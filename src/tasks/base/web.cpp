@@ -3,6 +3,7 @@
 #include "tasks/auto_buff/rune_track/motion_model.hpp"
 #include "tasks/auto_buff/type.hpp"
 #include "utils/common/type_common.hpp"
+#include "utils/plotter.hpp"
 #include "utils/utils.hpp"
 #include <array>
 #include <memory>
@@ -624,6 +625,20 @@ struct Web::Impl {
         d.rune_a_diff_log.handle_once(rune_target_state.a() - big_rune.sin_amplitude);
         d.rune_w_diff_log.handle_once(rune_target_state.w() - big_rune.sin_omega);
         d.write();
+        if (auto* sink = utils::plot_sink()) {
+            // 曲线只关心每帧的当前值：滚动窗口与日志缓冲一起展平成标量表发给 PlotJuggler。
+            nlohmann::json root;
+            {
+                std::lock_guard<std::mutex> lock(d.mtx);
+                root["debug"] = d.j;
+            }
+            {
+                auto& buf = Web::get_log_buffer();
+                std::lock_guard<std::mutex> lock(buf.mtx);
+                root["log"] = buf.j;
+            }
+            sink->plot(utils::flatten_scalars(root));
+        }
 #ifdef USE_RERUN
         rerun_visual::Recorder::instance().log_json("debug", d.j);
 #endif

@@ -5,12 +5,12 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>崇实战队自瞄系统网页调试器</title>
     <link rel="icon" href="{{ url_for('static', filename='崇实战队logo图标.png') }}" type="image/png" />
-    <link rel="preload" href="{{ url_for('static', filename='css/style.css', v='20261122b') }}" as="style" />
-    <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css', v='20261122b') }}" />
-    <script defer src="https://cdn.jsdelivr.net/npm/chart.js"></script>
-    <script defer src="{{ url_for('static', filename='js/chart_logic.js', v='20261122b') }}"></script>
+    <link rel="preload" href="{{ url_for('static', filename='css/style.css', v='20261125b') }}" as="style" />
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css', v='20261125b') }}" />
+    <script defer src="{{ url_for('static', filename='js/chart.umd.min.js', v='20261125b') }}"></script>
+    <script defer src="{{ url_for('static', filename='js/chart_logic.js', v='20261125b') }}"></script>
     <script defer src="{{ url_for('static', filename='js/json_view.js', v='20260609d') }}"></script>
-    <script defer src="{{ url_for('static', filename='js/main.js', v='20261122b') }}"></script>
+    <script defer src="{{ url_for('static', filename='js/main.js', v='20261125b') }}"></script>
   </head>
 
   <body>
@@ -18,7 +18,7 @@
       <img src="{{ url_for('static', filename='logo.JPG') }}" alt="崇实战队" width="52" height="52" />
       <div class="header-copy">
         <h1>崇实战队自瞄系统网页调试器</h1>
-        <p>{{ server_url }}</p>
+        <p>{{ server_url }} · {{ protocol_label }}</p>
       </div>
       <div class="header-status">
         <span id="data-status" class="status-pill">DATA</span>
@@ -64,10 +64,10 @@
               <label><input type="checkbox" data-key="target_pitch" /> Target Pitch</label>
               <label><input type="checkbox" data-key="gimbal_yaw" checked /> Gimbal Yaw</label>
               <label><input type="checkbox" data-key="gimbal_pitch" checked /> Gimbal Pitch</label>
-              <label><input type="checkbox" data-key="control_v_yaw" /> Control V Yaw</label>
-              <label><input type="checkbox" data-key="control_v_pitch" /> Control V Pitch</label>
-              <label><input type="checkbox" data-key="control_a_yaw" /> Control A Yaw (°/s²)</label>
-              <label><input type="checkbox" data-key="control_a_pitch" /> Control A Pitch (°/s²)</label>
+              <label><input type="checkbox" data-key="control_v_yaw" {% if has_va %}checked{% endif %} /> Control V Yaw</label>
+              <label><input type="checkbox" data-key="control_v_pitch" {% if has_va %}checked{% endif %} /> Control V Pitch</label>
+              <label><input type="checkbox" data-key="control_a_yaw" {% if has_va %}checked{% endif %} /> Control A Yaw (°/s²)</label>
+              <label><input type="checkbox" data-key="control_a_pitch" {% if has_va %}checked{% endif %} /> Control A Pitch (°/s²)</label>
               <label><input type="checkbox" data-key="fly_time" /> Fly Time</label>
               <label><input type="checkbox" data-key="target_v_yaw" /> Target V Yaw</label>
               <label><input type="checkbox" data-key="target_v_roll" /> Target V Roll</label>

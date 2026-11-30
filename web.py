@@ -29,6 +29,11 @@ log_path = "/dev/shm/awakening_log.json"
 
 port = 9000
 
+# 38B V/A 通信版本；awakening-vision 的副本保持 18B 标准标识。
+COMM_VERSION = "vision-va-38b"
+COMM_PROTOCOL_LABEL = "38B / p-v-a + fire"
+COMM_HAS_VA = True
+
 fd = None
 mapfile = None
 use_shared_memory = False
@@ -375,7 +380,12 @@ def add_target_distance(data):
 @app.route("/")
 def index():
     url = f"http://{get_local_ip()}:{port}"
-    return render_template("index.html", server_url=url)
+    return render_template(
+        "index.html",
+        server_url=url,
+        protocol_label=COMM_PROTOCOL_LABEL,
+        has_va=COMM_HAS_VA,
+    )
 
 
 @app.route("/video")
@@ -424,6 +434,18 @@ def get_log():
         return no_store_json(data)
     except Exception as e:
         return no_store_json({"error": str(e)}, 500)
+
+
+@app.route("/protocol")
+def get_protocol():
+    return no_store_json(
+        {
+            "ok": True,
+            "version": COMM_VERSION,
+            "label": COMM_PROTOCOL_LABEL,
+            "has_va": COMM_HAS_VA,
+        }
+    )
 
 
 if __name__ == "__main__":
