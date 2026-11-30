@@ -34,3 +34,6 @@ model/at.onnx
 model/at.engine
 Camera
 output
+
+# 本地备份文件
+*.bak_*
