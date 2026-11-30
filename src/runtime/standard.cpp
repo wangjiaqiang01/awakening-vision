@@ -13,6 +13,7 @@
 #include "utils/io/video_save.hpp"
 #include "utils/io/serial_trace.hpp"
 #include "utils/io/timing_csv.hpp"
+#include "utils/plotter.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -176,6 +177,27 @@ int main(int argc, char** argv) {
     if (second_arg) {
         debug = second_arg.value() == "true";
     }
+    // --plot / --plot=<port> / --debug-udp（与 vision-d 的参数名保持一致）：
+    // 打开逐帧曲线发送，独立于 Web 前端是否在运行。
+    bool plot_enabled = false;
+    uint16_t plot_port = 9870;
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i] ? argv[i] : "";
+        if (arg == "--plot" || arg == "--debug-udp") {
+            plot_enabled = awakening::utils::set_plot_target();
+        } else if (arg.rfind("--plot=", 0) == 0) {
+            plot_port = 9870;
+            try {
+                plot_port = static_cast<uint16_t>(std::stoi(arg.substr(7)));
+            } catch (...) {
+                plot_port = 9870;
+            }
+            plot_enabled = awakening::utils::set_plot_target("127.0.0.1", plot_port);
+        }
+    }
+    if (plot_enabled) {
+        AWAKENING_INFO("plot: 逐帧曲线已发往 UDP 127.0.0.1:{}（PlotJuggler UDP Server）", plot_port);
+    }
     auto config = YAML::LoadFile(config_path);
     Scheduler s;
     std::atomic<Mode> mode = str_to_Mode(config["mode"].as<std::string>());
@@ -299,7 +321,7 @@ int main(int argc, char** argv) {
     LogCtx log_ctx;
     std::optional<VisionDebugCtx> dbg;
     std::pair<double, double> operator_offset = std::make_pair(0, 0);
-    if (debug) {
+    if (debug || plot_enabled) {
         dbg.emplace();
         dbg->camera_info_ = camera_info;
     }
@@ -1210,7 +1232,8 @@ int main(int argc, char** argv) {
             cmd.timestamp - serial_tf_offset
         );
         cmd.aim_point.transform(old_in_camera_cv, std::to_underlying(SimpleFrame::CAMERA_CV));
-        if (dbg && is_web_running()) {
+        if (dbg) {
+            // 仅开 --plot 时没有 Web 前端也必须更新，否则曲线里的 yaw/pitch/控制量全是常数。
             dbg->gimbal_cmd.set(cmd);
         }
     };
@@ -1250,7 +1273,7 @@ int main(int argc, char** argv) {
     if (dbg) {
         s.add_rate_source<>("debug", 45.0, [&]() {
             auto __armor_target = armor_target.read();
-            if (is_web_running()) {
+            if (is_web_running() || plot_enabled) {
                 static Web web;
                 dbg->type =
                     (mode == Mode::AutoAim) ? VisionDebugCtx::AUTO_AIM : VisionDebugCtx::AUTO_BUFF;
@@ -1260,7 +1283,10 @@ int main(int argc, char** argv) {
                 __armor_target.write_log(current_select_id);
                 __rune_target.write_log();
                 wheel_odometry.write_log();
-                auto img_now = dbg->img_frame.get().timestamp;
+                // 只有 Web 前端在跑时图像才会进 dbg->img_frame；否则用当前时间兜底，
+                // 避免拿默认时间戳去查 TF。
+                auto img_now =
+                    is_web_running() ? dbg->img_frame.get().timestamp : Clock::now();
                 dbg->armor_target.set(__armor_target);
                 dbg->rune_target.set(__rune_target);
                 dbg->auto_aim_fsm_state.set(auto_aim_fsm_controller.get_state());
@@ -1286,14 +1312,17 @@ int main(int argc, char** argv) {
                 dbg->odom_in_camera_cv.set(odom_in_camera_cv);
                 dbg->bullet_positions.set(bullet_poss);
                 web.write_debug_data(dbg.value());
-                auto img = dbg->img_frame.get();
-                auto debug_img = img.src_img.clone();
-                if (img.format == PixelFormat::RGB) {
-                    cv::cvtColor(debug_img, debug_img, cv::COLOR_RGB2BGR);
-                }
-                if (!debug_img.empty()) {
-                    web.draw(debug_img, dbg.value());
-                    web.write_shm(debug_img);
+                // 只有 Web 前端在跑才需要调试图；仅开 --plot 时省掉克隆、绘制与 JPEG 编码。
+                if (is_web_running()) {
+                    auto img = dbg->img_frame.get();
+                    auto debug_img = img.src_img.clone();
+                    if (img.format == PixelFormat::RGB) {
+                        cv::cvtColor(debug_img, debug_img, cv::COLOR_RGB2BGR);
+                    }
+                    if (!debug_img.empty()) {
+                        web.draw(debug_img, dbg.value());
+                        web.write_shm(debug_img);
+                    }
                 }
             }
 

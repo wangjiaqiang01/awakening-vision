@@ -228,6 +228,12 @@ very_aimer:
 
   fire_delay_min: 0.01
   fire_delay_max: 0.05
+
+  # 视觉端实际云台到位门控（只卡 yaw，pitch 不开火门限）
+  # 进入窗口：|gimbal_yaw-target_yaw| < enter；退出窗口：> exit（迟滞）；连续保持 hold_ms 才允许开火
+  fire_gate_yaw_enter_deg: 0.5
+  fire_gate_yaw_exit_deg: 0.8
+  fire_gate_hold_ms: 10.0
   
   # 武科原版 Planner 参数
   max_yaw_acc: 40

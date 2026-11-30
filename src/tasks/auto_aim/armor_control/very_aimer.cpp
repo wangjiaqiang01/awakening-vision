@@ -7,6 +7,7 @@
 #include "utils/logger.hpp"
 #include "utils/utils.hpp"
 #include <cmath>
+#include <chrono>
 #include <cstdlib>
 #include <limits>
 #include <memory>
@@ -51,6 +52,10 @@ struct VeryAimer::Impl {
         double min_enable_yaw_deg;
         MpcMode mpc_mode = MpcMode::VisionD;
         double gimbal_response_delay_ms = 0.0;
+        // 实际云台到位门控：只有云台真实 yaw 进入目标窗口并保持一段时间才允许开火
+        double fire_gate_yaw_enter_deg = 0.5;
+        double fire_gate_yaw_exit_deg = 0.8;
+        double fire_gate_hold_ms = 10.0;
 
         void load(const YAML::Node& config) {
             sample_total_time = config["sample_total_time"].as<double>();
@@ -71,6 +76,23 @@ struct VeryAimer::Impl {
             gimbal_response_delay_ms = config["gimbal_response_delay_ms"]
                 ? config["gimbal_response_delay_ms"].as<double>()
                 : 0.0;
+            fire_gate_yaw_enter_deg = config["fire_gate_yaw_enter_deg"]
+                ? config["fire_gate_yaw_enter_deg"].as<double>()
+                : 0.5;
+            fire_gate_yaw_exit_deg = config["fire_gate_yaw_exit_deg"]
+                ? config["fire_gate_yaw_exit_deg"].as<double>()
+                : 0.8;
+            fire_gate_hold_ms =
+                config["fire_gate_hold_ms"] ? config["fire_gate_hold_ms"].as<double>() : 10.0;
+            if (!std::isfinite(fire_gate_yaw_enter_deg) || !std::isfinite(fire_gate_yaw_exit_deg)
+                || !std::isfinite(fire_gate_hold_ms) || fire_gate_yaw_enter_deg <= 0.0
+                || fire_gate_yaw_exit_deg < fire_gate_yaw_enter_deg || fire_gate_hold_ms < 0.0
+                || fire_gate_hold_ms > 100.0)
+            {
+                throw std::invalid_argument(
+                    "very_aimer: invalid fire gate params (enter <= exit, positive, hold in [0,100] ms)"
+                );
+            }
             if (!std::isfinite(sample_total_time) || sample_total_time <= 0.0
                 || sample_horizon < 2)
             {
@@ -401,6 +423,10 @@ struct VeryAimer::Impl {
     dta_utils::ControlPoint aim_center_target_traj_cp0_;
     double last_fly_time_ = 0.0;
     int last_select_ = -1;
+    // 实际云台门控状态：进入窗口后开始计时，离开退出窗口才复位
+    bool fire_gate_active_ = false;
+    std::chrono::steady_clock::time_point fire_gate_since_{};
+    std::chrono::steady_clock::time_point last_gate_block_log_{};
     VeryAimDebugInfo debug_;
     [[nodiscard]] GimbalCmd very_aim(
         const ArmorTarget& _target,
@@ -425,6 +451,10 @@ struct VeryAimer::Impl {
             && shoot_in_gimbal_odom.isApprox(last_input_.shoot_in_gimbal_odom, 1e-2);
         const bool gimbal_pose_same = prev_valid
             && gimbal_in_gimbal_odom.isApprox(last_input_.gimbal_in_gimbal_odom, 1e-2);
+        // 只有第一次进入（或上一帧无目标）时清一次门控；换板/换目标靠 yaw 误差退出窗口自然复位
+        if (!prev_valid) {
+            fire_gate_active_ = false;
+        }
         // vision_d 模式对齐新真机哨兵链路：每次调用直接重算前向窗口，不复用旧轨迹插值。
         const bool is_same = !use_vision_d && prev_valid && this_id_same && fsm_same
             && bullet_speed_same && shoot_pose_same && gimbal_pose_same;
@@ -897,6 +927,49 @@ struct VeryAimer::Impl {
                 //     cmd.no_shoot();
                 // }
             }
+        }
+
+        // 视觉端最后一道开火门控：计划认为可打，还必须等实际云台 yaw 进入目标窗口并保持 10 ms。
+        // 这里必须比较“实际云台 yaw”与“弹丸到达时刻的目标 yaw”，也就是 target_traj 的 t=0 点。
+        // 注意不能用上面的 target_yaw：它在 eval_time=2*dt(20ms) 处，含义是下发给下位机的
+        // 提前量；如果用它做门控，6 rad/s 目标会平白多出约 0.36deg 的门控偏置。
+        const auto gimbal_rpy =
+            utils::matrix2rpy<double>(gimbal_in_gimbal_odom.linear(), utils::RPYOrder::ZYX);
+        const double actual_gimbal_yaw = angles::normalize_angle(gimbal_rpy[2]);
+        const auto gate_target_at_impact = target_traj.Trajectory::state_at(0.0);
+        const double gate_target_yaw =
+            angles::normalize_angle(gate_target_at_impact.yaw_state.p + target_traj_cp0.yaw);
+        const double gate_yaw_error = abs_angle_error(actual_gimbal_yaw, gate_target_yaw);
+        const bool gate_inside =
+            gate_yaw_error < angles::from_degrees(params_.fire_gate_yaw_enter_deg);
+        const bool gate_outside =
+            gate_yaw_error > angles::from_degrees(params_.fire_gate_yaw_exit_deg);
+        const auto gate_now = std::chrono::steady_clock::now();
+        if (gate_outside) {
+            fire_gate_active_ = false;
+        } else if (!fire_gate_active_ && gate_inside) {
+            fire_gate_active_ = true;
+            fire_gate_since_ = gate_now;
+        }
+        const bool gate_ready = fire_gate_active_
+            && std::chrono::duration<double>(gate_now - fire_gate_since_).count()
+                >= params_.fire_gate_hold_ms * 1e-3;
+        const bool planned_fire = cmd.fire_advice;
+        cmd.fire_advice = planned_fire && gate_ready;
+        if (planned_fire && !gate_ready
+            && std::chrono::duration<double>(gate_now - last_gate_block_log_).count() > 0.5)
+        {
+            AWAKENING_INFO(
+                "fire_gate blocked: gimbal_yaw={:.2f} target_yaw={:.2f} err={:.2f} active={} hold_reached={}",
+                angles::to_degrees(actual_gimbal_yaw),
+                angles::to_degrees(gate_target_yaw),
+                angles::to_degrees(gate_yaw_error),
+                fire_gate_active_,
+                fire_gate_active_
+                    && std::chrono::duration<double>(gate_now - fire_gate_since_).count()
+                        >= params_.fire_gate_hold_ms * 1e-3
+            );
+            last_gate_block_log_ = gate_now;
         }
 
         return cmd;
