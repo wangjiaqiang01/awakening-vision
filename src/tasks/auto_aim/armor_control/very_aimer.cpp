@@ -814,16 +814,16 @@ struct VeryAimer::Impl {
         };
         dta_utils::GimbalState control;
         if (use_vision_d) {
-            // 对齐 vision-d 6 参 Planner::plan + 下发外推：
-            // 取第 1 步 (+dt) 的位置和速度、u(0, 0) 的加速度，位置再外推 1 步到 +2*dt（dt=0.01s 即 +20ms）。
-            const auto step0 = mpc_traj_->step_state(0);
-            const auto step1 = mpc_traj_->step_state(1);
-            control.yaw_state.p = step1.yaw_state.p + dt * step1.yaw_state.v;
-            control.yaw_state.v = step1.yaw_state.v;
-            control.yaw_state.a = step0.yaw_state.a;
-            control.pitch_state.p = step1.pitch_state.p + dt * step1.pitch_state.v;
-            control.pitch_state.v = step1.pitch_state.v;
-            control.pitch_state.a = step0.pitch_state.a;
+            // 对齐 vision-d 的 x2 / v2 / u2：位置、速度、加速度三路取同一个节点（第 2 步 = +2*dt）。
+            // 之前 p/v 取 step_state(1)、a 取 step_state(0)，再叠加 step_state 把节点号当秒用的
+            // 缺陷，三路时基能差到 1 s，云台会被互相矛盾的 p/v/a 拽住（表现为波峰处一小段水平）。
+            const auto step2 = mpc_traj_->step_state(2);
+            control.yaw_state.p = step2.yaw_state.p;
+            control.yaw_state.v = step2.yaw_state.v;
+            control.yaw_state.a = step2.yaw_state.a;
+            control.pitch_state.p = step2.pitch_state.p;
+            control.pitch_state.v = step2.pitch_state.v;
+            control.pitch_state.a = step2.pitch_state.a;
         } else {
             control = get_control(time_in_traj);
         }

@@ -922,14 +922,24 @@ public:
         GimbalState::State pitch = pitch_control_traj_.state_at(t);
         return GimbalState(yaw, pitch);
     }
+    // 取第 k 个节点的状态。注意 control_traj 的时间标签是 t_current + k*dt，
+    // 这里的 k 是节点下标、不是秒。早期实现直接把 k 当时间传给 state_at()，
+    // 在 time_in_traj=0、horizon*dt=1.0s 时会被 clamp 到最后一个节点（+1 s），
+    // 于是同一帧里 p/v 取到 +1 s、a 取到 0 s，三路时基相差 1 s。
     [[nodiscard]] inline GimbalState step_state(size_t k) const noexcept {
         if (yaw_control_traj_.empty() || pitch_control_traj_.empty())
             return {};
         const size_t yaw_idx = std::min(k, yaw_control_traj_.size() - 1);
         const size_t pitch_idx = std::min(k, pitch_control_traj_.size() - 1);
+        const double yaw_t0 = yaw_control_traj_.get_prefix().front();
+        const double pitch_t0 = pitch_control_traj_.get_prefix().front();
         return GimbalState(
-            yaw_control_traj_.state_at(yaw_idx),
-            pitch_control_traj_.state_at(pitch_idx)
+            yaw_control_traj_.state_at(
+                yaw_t0 + static_cast<double>(yaw_idx) * yaw_solver_.params_.dt
+            ),
+            pitch_control_traj_.state_at(
+                pitch_t0 + static_cast<double>(pitch_idx) * pitch_solver_.params_.dt
+            )
         );
     }
 };
