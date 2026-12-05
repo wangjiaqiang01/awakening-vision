@@ -134,13 +134,15 @@ int tiny_setup(
     work->iter = 0;
 
     // Initialize cache
+    // work->Q / work->R 已存成 Q+rho、R+rho 供 ADMM 线性项使用；cache 接口内部还会再加一次
+    // rho，所以这里必须传原始 Q/R，否则 Riccati 拿到 Q+2rho、R+2rho，与 ADMM 的二次型不一致。
     status = tiny_precompute_and_set_cache(
         cache,
         Adyn,
         Bdyn,
         fdyn,
-        work->Q.asDiagonal(),
-        work->R.asDiagonal(),
+        Q,
+        R,
         nx,
         nu,
         rho,
