@@ -8,9 +8,9 @@
     <link rel="preload" href="{{ url_for('static', filename='css/style.css', v='20261125b') }}" as="style" />
     <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css', v='20261125b') }}" />
     <script defer src="{{ url_for('static', filename='js/chart.umd.min.js', v='20261125b') }}"></script>
-    <script defer src="{{ url_for('static', filename='js/chart_logic.js', v='20261125b') }}"></script>
+    <script defer src="{{ url_for('static', filename='js/chart_logic.js', v='20261201a') }}"></script>
     <script defer src="{{ url_for('static', filename='js/json_view.js', v='20260609d') }}"></script>
-    <script defer src="{{ url_for('static', filename='js/main.js', v='20261125b') }}"></script>
+    <script defer src="{{ url_for('static', filename='js/main.js', v='20261201a') }}"></script>
   </head>
 
   <body>
@@ -77,6 +77,8 @@
               <label><input type="checkbox" data-key="pitch_diff" /> Pitch Diff</label>
               <label><input type="checkbox" data-key="enable_yaw_diff" /> Enable Yaw Diff</label>
               <label><input type="checkbox" data-key="enable_pitch_diff" /> Enable Pitch Diff</label>
+              <label><input type="checkbox" data-key="id" /> ID</label>
+              <label><input type="checkbox" data-key="fire_flag" /> Fire Flag</label>
             </div>
 
             <div class="range-row">

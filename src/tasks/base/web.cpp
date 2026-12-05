@@ -580,6 +580,7 @@ struct Web::Impl {
         static double last_yaw = 0.0;
         auto gimbal_yaw_pitch = ctx.gimbal_yaw_pitch.get();
         auto cmd = ctx.gimbal_cmd.get();
+        const bool cmd_valid_now = cmd.appear;
         cmd = cmd.appear ? cmd : last_cmd;
         last_cmd = cmd;
         auto armor_target = ctx.armor_target.get();
@@ -613,6 +614,9 @@ struct Web::Impl {
         d.control_a_yaw_log.handle_once(cmd.a_yaw);
         d.control_a_pitch_log.handle_once(cmd.a_pitch);
         d.fly_time_log.handle_once(cmd.fly_time);
+        // 选板 id（-1 表示无目标）与开火建议，供主图曲线观察换板与开火时序。
+        d.id_log.handle_once(static_cast<double>(cmd_valid_now ? cmd.select_id : -1));
+        d.fire_flag_log.handle_once((cmd_valid_now && cmd.fire_advice) ? 1.0 : 0.0);
         d.target_v_yaw_log.handle_once(armor_target_state.vyaw());
         d.target_v_roll_log.handle_once(rune_target_state.v_roll(rune_target.voter));
         talos::ipc::GroundTruthRune big_rune;
@@ -758,7 +762,9 @@ struct Web::Impl {
     X(double, 100, yaw_diff) \
     X(double, 100, pitch_diff) \
     X(double, 100, enable_yaw_diff) \
-    X(double, 100, enable_pitch_diff)
+    X(double, 100, enable_pitch_diff) \
+    X(double, 100, id) \
+    X(double, 100, fire_flag)
 #define GEN_LOG(TYPE, SIZE, NAME) DatasStream<TYPE, SIZE> NAME##_log { #NAME, j, mtx };
 
 #define X(TYPE, SIZE, NAME) GEN_LOG(TYPE, SIZE, NAME)

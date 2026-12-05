@@ -16,6 +16,7 @@
 #include "utils/plotter.hpp"
 #include <algorithm>
 #include <array>
+#include <fstream>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -362,6 +363,14 @@ int main(int argc, char** argv) {
     // 哨兵（IMU 安装 .Pitch = 0）实机验证为 -1；IMU 倒装的车（如六轮步兵 .Pitch = 180）需要 +1。
     // 首次上车先小角度点动：云台往反方向走就说明这一项要取反（改 config/dong.yaml，无需重编译）。
     const double pitch_sign = config["serial"]["pitch_sign"].as<double>(-1.0);
+    // a 前馈下发增益（0 = 完全不下发加速度；扫参范围 0 ~ 0.1，步进 0.005）。
+    // 只缩放发送边界上的 a 幅值，不影响 very_aimer 内部的轨迹规划。
+    const double a_send_gain_yaw = config["a_send_gain"] && config["a_send_gain"]["yaw"]
+        ? config["a_send_gain"]["yaw"].as<double>(0.0)
+        : 0.0;
+    const double a_send_gain_pitch = config["a_send_gain"] && config["a_send_gain"]["pitch"]
+        ? config["a_send_gain"]["pitch"].as<double>(0.0)
+        : 0.0;
     // ---- debug timing CSV: 运行中实时落盘，不改变控制路径 ----
     const bool debug_timing_enable =
         config["debug_timing"] && config["debug_timing"]["enable"].as<bool>(false);
@@ -400,6 +409,11 @@ int main(int argc, char** argv) {
 
     if (serial) {
         AWAKENING_INFO("serial pitch_sign = {} (按实车云台方向在 config/dong.yaml 调整)", pitch_sign);
+        AWAKENING_INFO(
+            "a_send_gain yaw = {} pitch = {} (0 表示不下发加速度)",
+            a_send_gain_yaw,
+            a_send_gain_pitch
+        );
         if (telemetry_gimbal_id <= 0 || telemetry_shoot_id <= 0) {
             AWAKENING_WARN(
                 "serial.telemetry_gimbal_id/shoot_id 未配置：不再解析旧协议回传，"
@@ -1072,8 +1086,24 @@ int main(int argc, char** argv) {
             const float raw_pitch_deg = static_cast<float>(pitch_sign * cmd.pitch);
             const float raw_v_yaw_deg_s = static_cast<float>(cmd.v_yaw);
             const float raw_v_pitch_deg_s = static_cast<float>(pitch_sign * cmd.v_pitch);
-            const float raw_a_yaw_deg_s2 = static_cast<float>(cmd.a_yaw);
-            const float raw_a_pitch_deg_s2 = static_cast<float>(pitch_sign * cmd.a_pitch);
+            // 运行期热调增益：/tmp/a_gain.txt 写 "yaw pitch"（如 "0 0.08"），每 200 ms 重读，
+            // 便于同一段靶况里做 A/B；文件不存在/解析失败就沿用 YAML 的值。
+            static auto gain_next_read = Clock::now();
+            static double gain_live_yaw = a_send_gain_yaw;
+            static double gain_live_pitch = a_send_gain_pitch;
+            if (now >= gain_next_read) {
+                gain_next_read = now + std::chrono::milliseconds(200);
+                std::ifstream gain_in("/tmp/a_gain.txt");
+                double gy = 0.0;
+                double gp = 0.0;
+                if (gain_in >> gy >> gp) {
+                    gain_live_yaw = gy;
+                    gain_live_pitch = gp;
+                }
+            }
+            const float raw_a_yaw_deg_s2 = static_cast<float>(cmd.a_yaw * gain_live_yaw);
+            const float raw_a_pitch_deg_s2 =
+                static_cast<float>(pitch_sign * cmd.a_pitch * gain_live_pitch);
             const double target_distance_m = raw_target
                 ? (cmd.aim_point.pose.translation() - shoot_in_gimbal_odom.translation()).norm()
                 : 0.0;

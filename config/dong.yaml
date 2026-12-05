@@ -6,7 +6,6 @@ serial:
   enable: true
   device_name: /dev/serial/by-id/usb-YueLuEmbedded_Vision_Comm_port_3855315E3439-if00
   baud_rate: 115200
-  char_size: 8
   read_buf_size: 4096
   # 同济协议：回传 ID 1 = 云台姿态（yaw/pitch/roll 度）、2 = 弹速；
   # 发送为 38 字节控制帧（id1 云台角 + id2 开火 + id3 角速度 + id4 角加速度），见 src/utils/drivers/command_protocol.hpp。
@@ -42,6 +41,13 @@ serial:
 # 2026-11-23 摇云台实测标定：2000 时静止目标相位差 +5.75ms（std=0.537°），改为 -3750 后残差 ~0ms（std=0.086°）。
 serial_send_to_image_microseconds: -3750
 use_sim: false
+
+# 发送边界 a 前馈增益：0 = 完全不下发加速度；扫参范围 0 ~ 0.1，步进 0.005。
+# 只缩放 id4{a_yaw,a_pitch} 的幅值，不改 very_aimer 内部规划。
+# 实车热调：echo "<yaw> <pitch>" > /tmp/a_gain.txt 可在运行中改增益（每 200ms 重读，删掉文件即回 YAML 值）
+a_send_gain:
+  yaw: 1
+  pitch: 1
 
 record:
  enable: true
@@ -210,7 +216,7 @@ auto_aim_fsm:
 
 very_aimer:
   # WUST 原版没有 type；当前 constructor 必填，显式 limit 即非 MPC 路径
-  type: mpc
+  type: limit
   # MPC 轨迹复用与取点模式（仅 type: mpc 时生效）：
   #   vision_d  = 帧驱动 plan 循环（无 1000Hz 定时），不复用旧轨迹，start_at_now 前向窗口 + 滞后前推 + k=1 外推 1 步（dt=0.01s 即 +20ms）
   #   awakening = 原版 1000Hz solver，居中窗口 + is_same 轨迹复用 + time_in_traj 线性插值
@@ -230,11 +236,12 @@ very_aimer:
   fire_delay_max: 0.05
 
   # 视觉端实际云台到位门控（只卡 yaw，pitch 不开火门限）
+  # 总开关：true 启用下面的 yaw 到位门控；false 完全跳过门控
+  fire_gate_enable: false
   # 进入窗口：|gimbal_yaw-target_yaw| < enter；退出窗口：> exit（迟滞）；连续保持 hold_ms 才允许开火
   fire_gate_yaw_enter_deg: 0.5
   fire_gate_yaw_exit_deg: 0.8
-  fire_gate_hold_ms: 10.0
-  
+  fire_gate_hold_ms: 10  
   # 武科原版 Planner 参数
   max_yaw_acc: 40
   max_pitch_acc: 50

@@ -56,6 +56,7 @@ struct VeryAimer::Impl {
         double fire_gate_yaw_enter_deg = 0.5;
         double fire_gate_yaw_exit_deg = 0.8;
         double fire_gate_hold_ms = 10.0;
+        bool fire_gate_enable = true;   // 开火门控总开关：false 时完全跳过 yaw 到位门控
 
         void load(const YAML::Node& config) {
             sample_total_time = config["sample_total_time"].as<double>();
@@ -84,6 +85,8 @@ struct VeryAimer::Impl {
                 : 0.8;
             fire_gate_hold_ms =
                 config["fire_gate_hold_ms"] ? config["fire_gate_hold_ms"].as<double>() : 10.0;
+            fire_gate_enable =
+                config["fire_gate_enable"] ? config["fire_gate_enable"].as<bool>() : true;
             if (!std::isfinite(fire_gate_yaw_enter_deg) || !std::isfinite(fire_gate_yaw_exit_deg)
                 || !std::isfinite(fire_gate_hold_ms) || fire_gate_yaw_enter_deg <= 0.0
                 || fire_gate_yaw_exit_deg < fire_gate_yaw_enter_deg || fire_gate_hold_ms < 0.0
@@ -452,7 +455,7 @@ struct VeryAimer::Impl {
         const bool gimbal_pose_same = prev_valid
             && gimbal_in_gimbal_odom.isApprox(last_input_.gimbal_in_gimbal_odom, 1e-2);
         // 只有第一次进入（或上一帧无目标）时清一次门控；换板/换目标靠 yaw 误差退出窗口自然复位
-        if (!prev_valid) {
+        if (!prev_valid || !params_.fire_gate_enable) {
             fire_gate_active_ = false;
         }
         // vision_d 模式对齐新真机哨兵链路：每次调用直接重算前向窗口，不复用旧轨迹插值。
@@ -835,10 +838,10 @@ struct VeryAimer::Impl {
         cmd.timestamp = Clock::now();
         cmd.yaw = angles::to_degrees(control_yaw);
         cmd.v_yaw = angles::to_degrees(control.yaw_state.v);
-        cmd.a_yaw = angles::to_degrees(control.yaw_state.a);
+        cmd.a_yaw = angles::to_degrees(std::clamp(control.yaw_state.a, -params_.max_yaw_acc, params_.max_yaw_acc));  // 剪到规划加速度上限后下发；幅值再由 a_send_gain 缩放
         cmd.pitch = angles::to_degrees(control_pitch);
         cmd.v_pitch = angles::to_degrees(control.pitch_state.v);
-        cmd.a_pitch = angles::to_degrees(control.pitch_state.a);
+        cmd.a_pitch = angles::to_degrees(std::clamp(control.pitch_state.a, -params_.max_pitch_acc, params_.max_pitch_acc));  // 同上
         cmd.target_yaw = angles::to_degrees(target_yaw);
         cmd.target_pitch = angles::to_degrees(target_pitch);
         cmd.fly_time = last_fly_time_;
@@ -951,9 +954,10 @@ struct VeryAimer::Impl {
             fire_gate_active_ = true;
             fire_gate_since_ = gate_now;
         }
-        const bool gate_ready = fire_gate_active_
-            && std::chrono::duration<double>(gate_now - fire_gate_since_).count()
-                >= params_.fire_gate_hold_ms * 1e-3;
+        const bool gate_ready = !params_.fire_gate_enable
+            || (fire_gate_active_
+                && std::chrono::duration<double>(gate_now - fire_gate_since_).count()
+                    >= params_.fire_gate_hold_ms * 1e-3);
         const bool planned_fire = cmd.fire_advice;
         cmd.fire_advice = planned_fire && gate_ready;
         if (planned_fire && !gate_ready
