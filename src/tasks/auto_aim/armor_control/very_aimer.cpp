@@ -65,6 +65,14 @@ struct VeryAimer::Impl {
         double min_enable_yaw_deg;
         MpcMode mpc_mode = MpcMode::VisionD;
         double gimbal_response_delay_ms = 0.0;
+        // 重装模式：yaw 固定锁车体中心，pitch 仍按所选装甲板做弹道解算
+        bool lock_center_yaw = false;
+        // 重装降频门控：保持当前下发中心，误差连续超阈值才跟正，移动后最小保持
+        bool low_rate_gate_enable = false;
+        double low_rate_gate_yaw_deadband_deg = 1.0;
+        double low_rate_gate_pitch_deadband_deg = 0.8;
+        int low_rate_gate_trigger_frames = 3;
+        double low_rate_gate_min_hold_ms = 200.0;
         // 实际云台到位门控：只有云台真实 yaw 进入目标窗口并保持一段时间才允许开火
         double fire_gate_yaw_enter_deg = 0.5;
         double fire_gate_yaw_exit_deg = 0.8;
@@ -101,6 +109,22 @@ struct VeryAimer::Impl {
             gimbal_response_delay_ms = config["gimbal_response_delay_ms"]
                 ? config["gimbal_response_delay_ms"].as<double>()
                 : 0.0;
+            lock_center_yaw =
+                config["lock_center_yaw"] ? config["lock_center_yaw"].as<bool>() : false;
+            low_rate_gate_enable =
+                config["low_rate_gate_enable"] ? config["low_rate_gate_enable"].as<bool>() : false;
+            low_rate_gate_yaw_deadband_deg = config["low_rate_gate_yaw_deadband_deg"]
+                ? config["low_rate_gate_yaw_deadband_deg"].as<double>()
+                : 1.0;
+            low_rate_gate_pitch_deadband_deg = config["low_rate_gate_pitch_deadband_deg"]
+                ? config["low_rate_gate_pitch_deadband_deg"].as<double>()
+                : 0.8;
+            low_rate_gate_trigger_frames = config["low_rate_gate_trigger_frames"]
+                ? config["low_rate_gate_trigger_frames"].as<int>()
+                : 3;
+            low_rate_gate_min_hold_ms = config["low_rate_gate_min_hold_ms"]
+                ? config["low_rate_gate_min_hold_ms"].as<double>()
+                : 200.0;
             fire_gate_yaw_enter_deg = config["fire_gate_yaw_enter_deg"]
                 ? config["fire_gate_yaw_enter_deg"].as<double>()
                 : 0.5;
@@ -135,6 +159,18 @@ struct VeryAimer::Impl {
             {
                 throw std::invalid_argument(
                     "very_aimer: gimbal_response_delay_ms must be finite and in [0, 100]"
+                );
+            }
+            if (!std::isfinite(low_rate_gate_yaw_deadband_deg)
+                || !std::isfinite(low_rate_gate_pitch_deadband_deg)
+                || !std::isfinite(low_rate_gate_min_hold_ms)
+                || low_rate_gate_yaw_deadband_deg <= 0.0
+                || low_rate_gate_pitch_deadband_deg <= 0.0
+                || low_rate_gate_trigger_frames < 1
+                || low_rate_gate_min_hold_ms < 0.0 || low_rate_gate_min_hold_ms > 5000.0)
+            {
+                throw std::invalid_argument(
+                    "very_aimer: invalid low_rate_gate params (deadbands > 0, trigger_frames >= 1, hold in [0,5000] ms)"
                 );
             }
             if (mpc_max_iter < 1 || mpc_max_iter > 1000) {
@@ -184,6 +220,18 @@ struct VeryAimer::Impl {
                 params_.mpc_out_index,
                 params_.gimbal_response_delay_ms
             );
+            if (params_.lock_center_yaw) {
+                AWAKENING_INFO("very_aimer: lock_center_yaw enabled (yaw tracks car center)");
+            }
+            if (params_.low_rate_gate_enable) {
+                AWAKENING_INFO(
+                    "very_aimer: low_rate_gate enabled (yaw_db={:.2f} deg, pitch_db={:.2f} deg, frames={}, min_hold={:.0f} ms)",
+                    params_.low_rate_gate_yaw_deadband_deg,
+                    params_.low_rate_gate_pitch_deadband_deg,
+                    params_.low_rate_gate_trigger_frames,
+                    params_.low_rate_gate_min_hold_ms
+                );
+            }
         }
     }
     [[nodiscard]] bool uses_vision_d_mpc() const noexcept {
@@ -285,7 +333,8 @@ struct VeryAimer::Impl {
         const ISO3& shoot_in_gimbal_odom,
         const ISO3& gimbal_in_gimbal_odom,
         double bullet_speed,
-        int aim_id
+        int aim_id,
+        const std::optional<Vec3>& yaw_target_in_odom
     ) const noexcept {
         dta_utils::ControlPoint cp;
         auto p = armor_pose.translation() - shoot_in_gimbal_odom.translation();
@@ -302,7 +351,11 @@ struct VeryAimer::Impl {
             return cp;
         }
         const auto [yaw_offset, pitch_offset] = get_yaw_pitch_offset();
-        const double desired_control_yaw = std::atan2(p.y(), p.x());
+        Vec3 yaw_vec = p;
+        if (yaw_target_in_odom) {
+            yaw_vec = *yaw_target_in_odom - shoot_in_gimbal_odom.translation();
+        }
+        const double desired_control_yaw = std::atan2(yaw_vec.y(), yaw_vec.x());
         auto desired_shoot = utils::rpy2matrix(Vec3(
             0.0,
             desired_pitch_opt.value() + pitch_offset,
@@ -335,6 +388,10 @@ struct VeryAimer::Impl {
             cp.valid = false;
             return cp;
         }
+        std::optional<Vec3> yaw_target_in_odom;
+        if (params_.lock_center_yaw) {
+            yaw_target_in_odom = target_state.pos();
+        }
         if (fsm == AutoAimFsm::AIM_WHOLE_CAR_CENTER) { //瞄准中间把目标推回原来板子的位置
             auto p = target_state.pos() - shoot_in_gimbal_odom.translation();
             double center_xy_dis = std::hypot(p.x(), p.y());
@@ -348,7 +405,8 @@ struct VeryAimer::Impl {
             shoot_in_gimbal_odom,
             gimbal_in_gimbal_odom,
             bullet_speed,
-            selected_armor
+            selected_armor,
+            yaw_target_in_odom
         );
     }
     [[nodiscard]] dta_utils::ControlPoint select_and_get_control_point(
@@ -485,6 +543,90 @@ struct VeryAimer::Impl {
     std::chrono::steady_clock::time_point fire_gate_since_{};
     std::chrono::steady_clock::time_point last_gate_block_log_{};
     VeryAimDebugInfo debug_;
+    // 降频门控状态（仅 heavy_engineer 配置开启）
+    bool last_call_output_valid_ = false;
+    bool low_rate_gate_valid_ = false;
+    int low_rate_gate_target_id_ = -1;
+    double low_rate_gate_held_yaw_deg_ = 0.0;
+    double low_rate_gate_held_pitch_deg_ = 0.0;
+    int low_rate_gate_over_frames_ = 0;
+    TimePoint low_rate_gate_last_move_ {};
+    // 上一次真正下发成功（非提前返回）后，下一次调用才保留门控保持状态；
+    // 中间丢目标时下一帧重新初始化，避免丢失后继续用旧中心等待。
+    void reset_low_rate_gate() noexcept {
+        low_rate_gate_valid_ = false;
+        low_rate_gate_target_id_ = -1;
+        low_rate_gate_held_yaw_deg_ = 0.0;
+        low_rate_gate_held_pitch_deg_ = 0.0;
+        low_rate_gate_over_frames_ = 0;
+    }
+    void apply_low_rate_gate(
+        double& control_yaw,
+        double& control_pitch,
+        int target_id,
+        TimePoint now
+    ) noexcept {
+        if (!params_.low_rate_gate_enable) {
+            return;
+        }
+        const double desired_yaw_deg = angles::to_degrees(control_yaw);
+        const double desired_pitch_deg = angles::to_degrees(control_pitch);
+        if (!low_rate_gate_valid_ || target_id != low_rate_gate_target_id_) {
+            // 首次捕获或换目标：立即对准当前中心，并从这个时刻开始计最小保持。
+            low_rate_gate_valid_ = true;
+            low_rate_gate_target_id_ = target_id;
+            low_rate_gate_held_yaw_deg_ = desired_yaw_deg;
+            low_rate_gate_held_pitch_deg_ = desired_pitch_deg;
+            low_rate_gate_over_frames_ = 0;
+            low_rate_gate_last_move_ = now;
+            AWAKENING_INFO(
+                "low_rate_gate: init/snap yaw={:.2f} pitch={:.2f} (target_id={})",
+                desired_yaw_deg,
+                desired_pitch_deg,
+                target_id
+            );
+        } else {
+            const double yaw_err_deg = std::abs(angles::to_degrees(
+                angles::shortest_angular_distance(
+                    angles::from_degrees(low_rate_gate_held_yaw_deg_),
+                    angles::from_degrees(desired_yaw_deg)
+                )
+            ));
+            const double pitch_err_deg = std::abs(angles::to_degrees(
+                angles::shortest_angular_distance(
+                    angles::from_degrees(low_rate_gate_held_pitch_deg_),
+                    angles::from_degrees(desired_pitch_deg)
+                )
+            ));
+            const bool over = yaw_err_deg > params_.low_rate_gate_yaw_deadband_deg
+                || pitch_err_deg > params_.low_rate_gate_pitch_deadband_deg;
+            if (over) {
+                ++low_rate_gate_over_frames_;
+            } else {
+                low_rate_gate_over_frames_ = 0;
+            }
+            const double since_move_ms =
+                std::chrono::duration<double, std::milli>(now - low_rate_gate_last_move_).count();
+            if (over && low_rate_gate_over_frames_ >= params_.low_rate_gate_trigger_frames
+                && since_move_ms >= params_.low_rate_gate_min_hold_ms)
+            {
+                low_rate_gate_held_yaw_deg_ = desired_yaw_deg;
+                low_rate_gate_held_pitch_deg_ = desired_pitch_deg;
+                low_rate_gate_over_frames_ = 0;
+                low_rate_gate_last_move_ = now;
+                AWAKENING_INFO(
+                    "low_rate_gate: follow new center yaw={:.2f} pitch={:.2f} (yaw_err={:.2f} deg, pitch_err={:.2f} deg, hold={:.0f} ms)",
+                    desired_yaw_deg,
+                    desired_pitch_deg,
+                    yaw_err_deg,
+                    pitch_err_deg,
+                    params_.low_rate_gate_min_hold_ms
+                );
+            }
+        }
+        control_yaw = angles::normalize_angle(angles::from_degrees(low_rate_gate_held_yaw_deg_));
+        control_pitch = angles::normalize_angle(angles::from_degrees(low_rate_gate_held_pitch_deg_));
+    }
     [[nodiscard]] GimbalCmd very_aim(
         const ArmorTarget& _target,
         double bullet_speed,
@@ -497,6 +639,13 @@ struct VeryAimer::Impl {
         }
         GimbalCmd cmd;
         cmd.appear = false;
+        {
+            const bool prev_call_output_valid = last_call_output_valid_;
+            last_call_output_valid_ = false;
+            if (!prev_call_output_valid) {
+                reset_low_rate_gate();
+            }
+        }
 
         const bool use_vision_d = uses_vision_d_mpc();
         const bool prev_valid = last_input_.valid;
@@ -544,9 +693,12 @@ struct VeryAimer::Impl {
         const double dt = params_.sample_total_time / horizon;
         // vision_d 模式下发时刻在规划时刻后 2*dt（dt=0.01s 即 20ms），
         // 只额外前推实测云台响应滞后超出 2*dt 的部分。
+        // MPC already looks 2*dt ahead. The limit path has no such
+        // response-time lookahead, so advance its target by the full delay.
+        const double response_delay_s = params_.gimbal_response_delay_ms * 1e-3;
         const double extra_lead_s = use_vision_d
-            ? std::max(0.0, params_.gimbal_response_delay_ms * 1e-3 - 2.0 * dt)
-            : 0.0;
+            ? std::max(0.0, response_delay_s - 2.0 * dt)
+            : response_delay_s;
         auto plan_target = target.fast_copy_without_ekf();
         if (extra_lead_s > 0.0) {
             plan_target.set_target_state([&](armor_point_motion_model::State& state) {
@@ -922,6 +1074,16 @@ struct VeryAimer::Impl {
         double target_pitch =
             angles::normalize_angle(target_gimbal_state.pitch_state.p + target_traj_cp0.pitch);
         cmd.timestamp = Clock::now();
+        if (params_.low_rate_gate_enable) {
+            // 在位置指令进入限速前做保持/跟正门控：保持期间目标坐标不动；
+            // 跟正时仍由下面的 cmd_rate_limit_dps 限速，把 1° 级小步摊成少量帧。
+            apply_low_rate_gate(control_yaw, control_pitch, _target.this_id, cmd.timestamp);
+            // 保持/离散步进不需要速度、加速度前馈，避免重装云台被额外高频激励。
+            control.yaw_state.v = 0.0;
+            control.yaw_state.a = 0.0;
+            control.pitch_state.v = 0.0;
+            control.pitch_state.a = 0.0;
+        }
         // 下发角速率保护：重建帧 eval_time 归零，命令会直接等于新瞄点（加速度限幅管不住），
         // 打开后把它摊成 2~6 帧的斜坡。<=0 时整段跳过，行为与改动前逐位一致。
         if (params_.cmd_rate_limit_dps > 0.0) {
@@ -1103,6 +1265,7 @@ struct VeryAimer::Impl {
             last_gate_block_log_ = gate_now;
         }
 
+        last_call_output_valid_ = true;
         return cmd;
     }
     void set_operator_offset(std::pair<double, double> offset) {

@@ -1,6 +1,7 @@
 mode: auto_aim
 enemy_color: blue
-bullet_speed: 21.0
+# 2026-12-15 按新步兵实测/vision-d 验证值改为 23.5（原 21.0；下位机遥测报 22 但反馈异常，后续以实测为准）。
+bullet_speed: 23.5
 
 serial:
   enable: true
@@ -23,7 +24,7 @@ serial:
   idle_timeout_ms: 3000
   reconnect_ms: 500
   # Mirror the proven in-team SrmLink behavior: fixed-rate, latest-value-only TX.
-  command_tx_hz: 1000
+  command_tx_hz: 500
   command_timeout_ms: 500
   command_guard:
     # raw = 发送边界完全旁路 command_guard；不是只把阈值放宽。
@@ -70,15 +71,23 @@ tf:
     # 2026-12-13 handeye re-solve: session dong-handeye-01 (23 views, 22.png excluded)
     # rot_rms 0.21 deg, trans_rms 0.0045 m, reproj 0.092 px
     # note: solved in telemetry/IMU frame; IMU is mounted 180 deg reversed on this car
-    t: [-0.22453743721674954, 0.05966693679765952, 0.012232993530194981]
+    # 2026-12-15: 沿光轴的前向平移在该手眼解里弱可观且与同车 vision-d 差 7.4cm；
+    # 暂采用 vision-d 新步兵实机验证值 (FLU: [0.150475, -0.060498, 0.007529] 前/左/上)，
+    # 转换到本仓库 GIMBAL/IMU 系（绕 z 转 180°，x/y 取反）得下述 t；R 仍用本车 12-13 手眼旋转。
+    t: [-0.150475, 0.060498, 0.007529]
     R: [-0.9991039162360721, -0.019309164351789976, -0.037663254423639096,
         0.020513674891165245, -0.9992817681503672, -0.03186121442656953,
         -0.03702099004894088, -0.032605275866212494, 0.998782429902271]
   shoot_in_gimbal:
     # 2026-12-13: 与 camera_in_gimbal 使用同一 GIMBAL/IMU 零位约定。
     # 相机与枪管近似平行，先复用手眼旋转；否则 very_aimer 会额外回推约 180 度。
-    # t 仍是旧枪口平移初值，后续精测只用于修正小角度与落点。
-    t: [0.1,0.0,0.0]
+    # 2026-12-15 实测：相机光心在枪口前方 8cm、右侧 6cm、基本等高。
+    # CAMERA 系 (x 前 / y 左 / z 上) 下 t_muzzle_in_cam = [-0.08, +0.06, 0.0]；
+    # t_shoot = t_cam + R_cam * t_muzzle_in_cam；相机 t 采用 vision-d 15.05cm 后重算得：
+    # [-0.071705, -0.001100, 0.008535]（GIMBAL 系 x 向后：枪口在原点前方 7.17cm、y≈0、高 0.85cm）。
+    # 注意：相机与枪口同步平移，两者相对向量不变，瞄准解算不变；仅 odom 参考点前移。
+    # 旧值 [0.1,0,0] 是未随 180 度翻转的旧车初值，等效把虚拟枪口放到真枪口后方约 17.2cm。
+    t: [-0.071705, -0.001100, 0.008535]
     R: [-0.9991039162360721, -0.019309164351789976, -0.037663254423639096,
         0.020513674891165245, -0.9992817681503672, -0.03186121442656953,
         -0.03702099004894088, -0.032605275866212494, 0.998782429902271]
@@ -196,10 +205,9 @@ armor_tracker:
   # 仅降低 EKF 测量更新率，detector 仍按原帧率跑；用于模拟同济 20Hz 观测。
   ekf_update_stride: 1
 
-  # 匹配门控：100/5=20px 中心误差；非初始帧 200/5=40px。
-  # 从 200/400 收回一半，观察武科灯条模型下的 found/ekf_frames 是否下降。
-  armor_match_gate: 50.0
-  armor_match_gate_not_all_init: 100.0
+  # 装甲板关联代价门限：普通状态100，未完全初始化状态200。
+  armor_match_gate: 100.0
+  armor_match_gate_not_all_init: 200.0
   armor_match_w_center_err: 5.0
   armor_match_w_angle_err: 10.0
   armor_match_w_side_length_err: 1.0
@@ -239,8 +247,10 @@ very_aimer:
   #   vision_d  = 帧驱动 plan 循环（无 1000Hz 定时），不复用旧轨迹，start_at_now 前向窗口 + 滞后前推 + k=1 外推 1 步（dt=0.01s 即 +20ms）
   #   awakening = 原版 1000Hz solver，居中窗口 + is_same 轨迹复用 + time_in_traj 线性插值
   mpc_mode: vision_d
-  # 实测云台响应滞后补偿 (ms)，仅 mpc_mode: vision_d 生效；自动扣除 2*dt 前视（参考 vision-d 的 planner_gimbal_response_delay_ms）
-  gimbal_response_delay_ms: 0.0
+  # 命令发出到云台实际响应的总延迟(ms)，包含串口、下位机和机械响应。
+  # limit 模式补偿全部；vision_d MPC 模式扣除已有的 2*dt 前视。
+  # 0保持现有行为。不要将同一段延迟再加进 prediction_delay。
+  gimbal_response_delay_ms: 0
   base_yaw_offset: 0.3
   base_pitch_offset: 3
   # base_yaw_offset: -0.0
@@ -378,6 +388,9 @@ camera:
     acquisition_frame_rate_enable: true
     acquisition_frame_rate: 150
     exposure_time: 3000
+    # SDK取帧时刻到实际曝光中点的额外相机/USB传输延迟，单位us。
+    # 0保持现有行为；调整后需重标 serial_send_to_image_microseconds。
+    transport_delay_us: 0
     gain: 16.0114
     gamma_enable: false
     gamma: 0.7 #Bayer用不了

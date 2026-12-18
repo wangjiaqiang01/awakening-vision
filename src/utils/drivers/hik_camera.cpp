@@ -1,10 +1,19 @@
 #ifdef USE_HikSDK
     #include "hik_camera.hpp"
+    #include <stdexcept>
     #ifdef USE_TRT
         #include "utils/cuda/cvtcolor.hpp"
     #endif
 namespace awakening {
 void HikCamera::load(const YAML::Node& config) {
+    // SDK buffer return follows exposure and USB transfer. Shift the frame
+    // timestamp back to the estimated exposure midpoint.
+    const auto transport_delay_us = config["transport_delay_us"]
+        ? config["transport_delay_us"].as<long long>() : 0LL;
+    if (transport_delay_us < 0 || transport_delay_us > 100000) {
+        throw std::invalid_argument("hik_camera: transport_delay_us must be in [0, 100000]");
+    }
+    camera_transport_delay_ = std::chrono::microseconds(transport_delay_us);
     std::string target_sn = config["target_sn"].as<std::string>();
     if (!initialize_camera(target_sn)) {
         AWAKENING_ERROR("Failed to initialize camera with SN: {}", target_sn);

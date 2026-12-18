@@ -1,0 +1,660 @@
+mode: auto_aim
+enemy_color: blue
+# 重装：弹速按 13 m/s 配置（原车配置 23.5）。
+bullet_speed: 13.0
+
+serial:
+  enable: true
+  device_name: /dev/serial/by-id/usb-YueLuEmbedded_Vision_Comm_port_2066328A4232-if00
+  baud_rate: 115200
+  char_size: 8
+  read_buf_size: 4096
+  # 同济协议：回传 ID 1 = 云台姿态（yaw/pitch/roll 度）、2 = 弹速；
+  # 发送为 18 字节控制帧（id1 云台角 + id2 开火标志），见 src/utils/drivers/command_protocol.hpp。
+  # ID 已对齐 control-2026 的 master_process.c InitParam 注册（gimbal=1, shoot=2）。
+  #
+  # 下发线协议版本（同一份代码跑新车/旧车）：
+  #   18 = 老固件，只有 id1 角 + id2 开火（当前新车固件属于这一类）
+  #   38 = 追加 id3{角速度} + id4{角加速度}，需要固件同时解析这两个 ID
+  # 改这一项不用重编译。固件不认 id3/4 时千万别填 38（按固定 18 字节切帧会错位）。
+  protocol: 18
+  telemetry_gimbal_id: 1
+  telemetry_shoot_id: 2
+  frame_timeout_ms: 1000
+  idle_timeout_ms: 3000
+  reconnect_ms: 500
+  # Mirror the proven in-team SrmLink behavior: fixed-rate, latest-value-only TX.
+  # 下位机按 USB 回调里\ 首部声明长度\整包校验，高频发送会被合并成多帧一包从而整包丢弃。
+  # 实测：100/200 Hz 云台精确跟随，300/500 Hz 完全不响应。取 100 Hz 留足余量。
+  command_tx_hz: 100
+  command_timeout_ms: 500
+  command_guard:
+    # raw = 发送边界完全旁路 command_guard；不是只把阈值放宽。
+    profile: raw
+    acquire_ms: 0
+    fire_settle_ms: 0
+    min_distance_m: 0.01
+    max_distance_m: 100.0
+    max_yaw_jump_deg: 360.0
+    max_pitch_jump_deg: 180.0
+    max_yaw_rate_deg_s: 1000000000.0
+    max_pitch_rate_deg_s: 1000000000.0
+    filter_time_constant_s: 0.0
+    fire_alignment_tolerance_deg: 180.0
+    reset_on_target_change: false
+  # 视觉 pitch（抬头为正）-> 固件 IMU Pitch 的符号，只在发送边界生效。
+  # 哨兵（IMU 安装 .Pitch = 0）实机验证为 -1；IMU 倒装的车（如六轮步兵 .Pitch = 180）应改为 1。
+  # 首次上车先小角度点动：云台朝反方向走就取反，改这里即可，无需重新编译。
+  # 手眼 R 已补偿遥测 yaw 的 180 度零位差；发送端不再额外加 180 度。
+  pitch_sign: -1
+  # 本车固件 pitch 与 TF 方向相反，运行和标定姿态副本均取反，二者必须一致。
+  # Telemetry RX 为固件原始值；网页/Plot 的 gimbal_pitch 与 cmd.pitch 统一为抬头为正，可直接比较；实际下发不变。
+  telemetry_pitch_sign: -1
+  # 台架调试总开火开关：true 时无论 fire_advice 如何都下发 fire=0。查完角度记得改回 false。
+  fire_disabled: true
+# IMU 时间戳相对图像时间戳的偏移（us）：packet_time = rx_time - serial_send_to_image_microseconds。
+# 负值把 IMU 往后移以补偿相机读出 + USB3 传输延迟（与 omni.yaml=-2500 / leg.yaml=-6000 同方向）；
+# 2026-12-13 +19000us 实验作废：该值来自固定靶模型误用于旋转靶数据，圆周拟合证明该数据时延信噪比不足，无法定标，回退旧值待实车固定靶快摇重标。
+# 2026-11-23 摇云台实测标定：2000 时静止目标相位差 +5.75ms（std=0.537°），改为 -3750 后残差 ~0ms（std=0.086°）。
+serial_send_to_image_microseconds: -3750
+use_sim: false
+
+# 发送边界 a 前馈增益：0 = 完全不下发加速度；扫参范围 0 ~ 0.1，步进 0.005。
+# 只缩放 id4{a_yaw,a_pitch} 的幅值，不改 very_aimer 内部规划；仅 serial.protocol: 38 时生效。
+a_send_gain:
+  yaw: 1
+  pitch: 1
+
+record:
+ enable: true
+
+debug_timing:
+  enable: true
+  every_n: 1
+  path: log/timing.csv
+
+tf:
+  camera_in_gimbal:
+    # 2026-12-18 新固定板 19 组；姿态按本车实测方向修正 pitch 后重新 Tsai 求解。
+    # 原始四元数 Rz(yaw)*Ry(pitch)*Rx(roll)，标定副本使用 Ry(-pitch)。
+    # 结果无需棋盘格 180 度补偿：R 接近单位阵，t 符合前/左/下机械几何。
+    t: [0.1494489214016518, 0.07391177370844366, -0.04207533773203042]
+    R: [0.999841684, 0.0000433777696, -0.0177934107,
+        -0.000201458027, 0.999960529, -0.00888250587,
+        0.0177923231, 0.00888468425, 0.999802228]
+  shoot_in_gimbal:
+    # CAMERA 系 t_muzzle_in_cam=[0,-0.08,+0.05]；t_shoot=t_cam+R*t_muzzle。
+    # 得枪口位于云台轴交点前方约14.86cm、右侧0.65cm、上方0.72cm。
+    t: [0.1485558, -0.0065291, 0.0072040]
+    R: [0.999841684, 0.0000433777696, -0.0177934107,
+        -0.000201458027, 0.999960529, -0.00888250587,
+        0.0177923231, 0.00888468425, 0.999802228]
+  omin_0_in_big_yaw:
+    t: [0.0,0.2,-0.1]
+    R: [0.0,-1.0,0.0,1.0,0.0,0.0,0.0,0.0,1.0]
+  omin_1_in_big_yaw:
+    t: [-0.1,-0.15,-0.1]
+    R: [-0.74314483,  0.66913061,  0.,
+      -0.66913061, -0.74314483 , 0.  ,
+       0.  ,        0.  ,        1.    ]
+
+
+wheel_odometry:
+  q_xyz: [10.0,10.0,1.0]
+  r_vxyz: [0.05,0.05,0.05]
+
+
+bullet_pick_up:
+  ballistic_trajectory:
+    gravity: 9.8
+    resistance: 0.092
+
+auto_exposure:
+  enable: true
+  target_brightness: 27.0
+  tolerance: 3.0
+  step_gain: 15.0
+  decay_step: 1
+  exposure_min: 200.0
+  exposure_max: 3000.0
+  control_interval_ms: 300
+
+armor_detector:
+  max_infer_num: 5
+  # 当前使用 OpenVINO 后端；YOLOv8 关键点路径保留在 yolo_detector 下，便于回退对比。
+  # yolo: 使用 同济迁移的 YOLOv8 关键点模型；openvino: 原 TUP/OpenVINO 路径。
+  backend: openvino
+  # YOLOv8 姿态模型（同济 迁移）。将 backend 改回 "yolo" 后启用。
+  # 原 TUP/OpenVINO 路径保持不变，便于回退对比。
+  yolo_detector:
+    model_path: ${ROOT_DIR}/model/yolov8.xml
+    device_name: "GPU.0"
+    conf_threshold: 0.7
+    nms_threshold: 0.3
+    input_w: 416
+    input_h: 416
+    class_num: 2
+  net_detector:
+    openvino:
+      model_path: ${ROOT_DIR}/model/opt-1208-001.onnx
+      device_name: "GPU"
+      perf_mode: "THROUGHPUT"
+      # priority: "HIGH"
+      # scheduling_core_type: "PCORE_ONLY"
+      execution_mode: "PERFORMANCE"
+      infer_request_buffer_num: 10
+    tensorrt:
+      model_path: ${ROOT_DIR}/model/opt-1208-001.onnx
+      copy_context_num: 3
+      min_free_mem_ratio: 0.1
+      use_cuda_preproces: true
+    armor_infer:
+      model_type: tup
+      conf_threshold: 0.2
+  number_classifier:
+    enable: true
+    model_path: ${ROOT_DIR}/model/mlp.onnx
+    label_path: ${ROOT_DIR}/model/label.txt
+  color_classifier:
+    enable: true
+    diff_threshold: 20.0
+  cv:
+    light:
+      bin_threshold: 120.0
+      net_ref_threshold_tol: 50.0
+      min_wh_ratio: 0.001
+      max_wh_ratio: 0.4
+      max_angle: 40.0
+    armor:
+      min_ratio: 0.8
+      max_ratio: 5.0
+
+
+# armor_tracker:
+#  lost_time_thres: 0.5
+#  lost_time_thres_outpost: 2.0
+#  tracking_thres: 10
+#  match_gate_armor: 50.0
+#  match_gate_not_all_init_armor: 100.0
+#  qxyz_common: [30.0, 30.0, 1.0]
+#  qyaw_common: 100.0
+#  qxyz_output: [1.0, 1.0, 0.5]
+#  qyaw_output: 0.01
+#  q_r: 0.0000001
+#  q_l: 0.0000001
+#  q_h: 0.0000001
+#  q_outpost_dz: 0.01
+#  enable_lights_measure: true
+#  light_match_length_ratio_gate: 0.2
+#  light_match_angle_gate: 0.2
+#  light_match_pos_gate_by_length_ratio: 5.0
+#  r_uv_at_1m: 70.0
+# r_uv_min: 30.0
+#  esekf_iter_num: 5
+
+armor_tracker:
+  esekf_iter_num: 5
+
+  lost_time_thres: 0.5
+  lost_time_thres_outpost: 2.0
+  tracking_thres: 10
+
+  # 选帧开关：1=关闭；5=每 5 个“本可进入 EKF 的有效观测帧”只真正更新 1 次。
+  # 仅降低 EKF 测量更新率，detector 仍按原帧率跑；用于模拟同济 20Hz 观测。
+  ekf_update_stride: 1
+
+  # 装甲板关联代价门限：普通状态100，未完全初始化状态200。
+  armor_match_gate: 100.0
+  armor_match_gate_not_all_init: 200.0
+  armor_match_w_center_err: 5.0
+  armor_match_w_angle_err: 10.0
+  armor_match_w_side_length_err: 1.0
+
+  qxyz_common: [30.0, 30.0, 1.0]
+  qyaw_common: 1.0
+  qxyz_output: [1.0, 1.0, 0.5]
+  qyaw_output: 0.01
+  q_r: 0.0000001
+  q_h: 0.0000001
+  q_wpr: 0.0000001
+  q_outpost_dz: 0.01
+
+  enable_lights_measure: true
+  light_match_length_ratio_gate: 0.2
+  light_match_angle_gate: 0.2
+  light_match_pos_gate_by_length_ratio: 5.0
+
+  r_sigma_px_by_length_ratio: 0.2
+  r_sigma_length_by_length_ratio: 0.5
+  r_sigma_angle: 0.5
+  r_sigma_armor_lights_depth_diff: 0.1
+
+auto_aim_fsm:
+  single_whole_up: 1.5
+  single_whole_down: 1.0
+  whole_pair_up: 10.5
+  whole_pair_down: 9.5 #1s内至少换2次板子  2pi  否则轨迹规划无意义
+  pair_center_up: 16.5
+  pair_center_down: 15.0
+  transfer_time: 0.5
+
+very_aimer:
+  # WUST 原版没有 type；当前 constructor 必填，显式 limit 即非 MPC 路径
+  type: limit
+  # 重装发射头惯性大：下发 yaw 锁车体中心，pitch 仍按装甲板弹道解算
+  lock_center_yaw: true
+  # 降频门控：保持当前下发中心，误差连续超阈值才跟正，跟正后最小保持一段时间
+  # 死区按 3m 处 13x10cm 装甲板可命中窗口近似（yaw ±1°，pitch ±0.8°）
+  low_rate_gate_enable: true
+  low_rate_gate_yaw_deadband_deg: 1.0
+  low_rate_gate_pitch_deadband_deg: 0.8
+  low_rate_gate_trigger_frames: 3
+  low_rate_gate_min_hold_ms: 5000
+  # MPC 轨迹复用与取点模式（仅 type: mpc 时生效）：
+  #   vision_d  = 帧驱动 plan 循环（无 1000Hz 定时），不复用旧轨迹，start_at_now 前向窗口 + 滞后前推 + k=1 外推 1 步（dt=0.01s 即 +20ms）
+  #   awakening = 原版 1000Hz solver，居中窗口 + is_same 轨迹复用 + time_in_traj 线性插值
+  mpc_mode: vision_d
+  # 命令发出到云台实际响应的总延迟(ms)，包含串口、下位机和机械响应。
+  # limit 模式补偿全部；vision_d MPC 模式扣除已有的 2*dt 前视。
+  # 0保持现有行为。不要将同一段延迟再加进 prediction_delay。
+  gimbal_response_delay_ms: 0
+  base_yaw_offset: 0.3
+  base_pitch_offset: 2
+  # base_yaw_offset: -0.0
+  # base_pitch_offset: -0.0
+  sample_total_time: 1.0
+
+  # 与 srm_auto_aim Planner 对齐：HORIZON=100, DT=0.01, 输出 index=50
+  sample_horizon: 200
+
+  # ---- MPC 专属参数（仅 type: mpc 生效；type: limit 时全部不读）----
+  # TinyMPC 的 ADMM 迭代预算。它不是硬约束，只是"算到多少步就停"；
+  # 设小了会把未收敛点当解交出去（status=11，x≈x0、u≈0），表现为命令原地不动。
+  mpc_max_iter: 60
+  # 下发取第几个节点（不写 = sample_horizon/2）。dt = sample_total_time/horizon = 5 ms，
+  # 6 => 30 ms 提前量；写 100 才是 vision-d 的"半时域"500 ms。
+  mpc_out_index: 6
+  # MPC 单独的加速度授权（<=0 = 沿用 max_yaw_acc / max_pitch_acc）。
+  # 与 limit 用的 max_*_acc 分开：授权过紧 MPC 会一直贴限幅，a 呈方波、手感发涩。
+  mpc_max_yaw_acc: 120
+  mpc_max_pitch_acc: 60
+
+  fire_delay_min: 0.01
+  fire_delay_max: 0.05
+
+  # 视觉端实际云台到位门控（只卡 yaw）。false = 完全跳过，恢复改动前的开火行为。
+  fire_gate_enable: false
+  # 进入窗口 |gimbal_yaw - target_yaw| < enter；退出窗口 > exit（迟滞）；连续保持 hold_ms 才放行。
+  # 比较的是 target_traj 的 t=0（弹丸到达时刻），不是下发的提前量 target_yaw。
+  fire_gate_yaw_enter_deg: 0.5
+  fire_gate_yaw_exit_deg: 0.8
+  fire_gate_hold_ms: 10
+
+  # 武科原版 Planner 参数
+  max_yaw_acc: 80
+  max_pitch_acc: 50
+
+  # 下发角速率保护（deg/s）：<=0 = 关闭（原行为）。
+  # 换板/重捕会让 this_id 变化 -> 重建帧 eval_time 归零 -> cmd 直接等于新瞄点，
+  # 加速度限幅管不住这一下，曲线上就是单帧尖峰。打开后摊成 2~6 帧斜坡。
+  # 150 fps 下 120°/s ≈ 0.8°/帧；跟踪快速目标时别低于 90。
+  cmd_rate_limit_dps: 120
+
+  # srm_auto_aim Planner: 快速靶 0.030 / 慢速靶 0.015
+  prediction_delay: 0.00
+  aim_center_more_prediction_time: 0.0
+
+  shooting_range_h: 0.12
+  shooting_range_w_small: 0.12
+  shooting_range_w_large: 0.24
+  min_enable_pitch_deg: 0.25
+  min_enable_yaw_deg: 0.25
+  ballistic_trajectory:
+    gravity: 9.8
+    resistance: 0.001
+
+rune_detector:
+  max_infer_num: 5
+  backend: openvino
+  net_detector:
+    openvino:
+      model_path: ${ROOT_DIR}/model/cb_rune.onnx
+      device_name: "GPU"
+      perf_mode: "THROUGHPUT"
+      # priority: "HIGH"
+      # scheduling_core_type: "PCORE_ONLY"
+      execution_mode: "PERFORMANCE"
+      infer_request_buffer_num: 10
+    tensorrt:
+      model_path: ${ROOT_DIR}/model/cb_rune.onnx
+      copy_context_num: 3
+      min_free_mem_ratio: 0.1
+      use_cuda_preproces: true
+    rune_infer:
+      model_type: cb
+      conf_threshold: 0.2
+  cv:
+    bin_threshold: 70
+    color_diff_thresh: 10
+    rune_r_min_area: 1
+    rune_r_max_area: 999999999
+    rune_r_1x1ratio_tol: 0.7
+    rune_r_fill_ratio_min: 0.1
+    rune_pan_min_area: 10
+    rune_pan_max_area: 99999999
+    rune_pan_cluster_radius: 70
+    rune_pan_max_square_ratio: 1.3
+
+
+rune_tracker:
+  lost_time_thres: 2.0
+  tracking_thres: 10
+  esekf_iter_num: 5
+  q_xyz: [0.0001, 0.0001, 0.0001]
+  q_yaw: 0.1
+  q_roll: 10.0
+  q_a: 0.00001
+  q_w: 0.00001
+  q_tau: 0.000001
+  match_gate: 50.0
+  voter_state_need_count: 50
+  voter_mode_need_count: 20
+  big_args_continue_time: 1.0
+  r_sigma_pix_by_hand_length_ratio_cv: 0.05
+  r_sigma_pix_by_hand_length_ratio_net: 0.2
+
+rune_aimer:
+  base_yaw_offset: -0.0
+  base_pitch_offset: -0.5
+  sample_total_time: 0.5
+  sample_horizon: 10
+  prediction_delay: -0.00
+  max_yaw_acc: 40
+  max_pitch_acc: 50
+  shooting_range_h: 0.12
+  shooting_range_w: 0.12
+  min_enable_pitch_deg: 0.25
+  min_enable_yaw_deg: 0.25
+  ballistic_trajectory:
+    gravity: 9.8
+    resistance: 0.001
+
+camera:
+  type: hik
+  hik_camera:
+    target_sn: DA1465128
+    adc_bit_depth_enable: false
+    adc_bit_depth: Bits_8
+    pixel_format: BayerRG8 #RGB8Packed
+    reverse_x: false
+    reverse_y: false
+    width: 1440
+    height: 1080
+    offset_x: 0
+    offset_y: 0
+    acquisition_frame_rate_enable: true
+    acquisition_frame_rate: 150
+    exposure_time: 3000
+    # SDK取帧时刻到实际曝光中点的额外相机/USB传输延迟，单位us。
+    # 0保持现有行为；调整后需重标 serial_send_to_image_microseconds。
+    transport_delay_us: 0
+    gain: 16.0114
+    gamma_enable: false
+    gamma: 0.7 #Bayer用不了
+    trigger_mode: Off
+    trigger_source: ""
+    trigger_activation: ""
+    format: "bgr"
+    use_cuda_cvt: true
+  camera_info:
+    #8mm
+    # image_width: 1440
+    # image_height: 1080
+    # camera_name: narrow_stereo
+    # camera_matrix:
+    #   rows: 3
+    #   cols: 3
+    #   data: [2419.64498,    0.     ,  719.05623,
+    #             0.     , 2414.38209,  538.71651,
+    #             0.     ,    0.     ,    1.     ]
+    # distortion_model: plumb_bob
+    # distortion_coefficients:
+    #   rows: 1
+    #   cols: 5
+    #   data: [-0.033521, 0.087954, -0.002045, -0.001438, 0.000000]
+    # rectification_matrix:
+    #   rows: 3
+    #   cols: 3
+    #   data: [1., 0., 0.,
+    #          0., 1., 0.,
+    #          0., 0., 1.]
+    # projection_matrix:
+    #   rows: 3
+    #   cols: 4
+    #   data: [2413.22632,    0.     ,  717.5196 ,    0.     ,
+    #             0.     , 2408.83228,  537.43444,    0.     ,
+    #             0.     ,    0.     ,    1.     ,    0.     ]
+    # 2026-12-18 heavy-intrinsics-chess-01：33 视角，棋盘格 11x8 / 30mm，重投影 RMS 0.102 px
+    image_width: 1440
+    image_height: 1080
+    camera_name: narrow_stereo
+    camera_matrix:
+      rows: 3
+      cols: 3
+      data: [2358.137108052918, 0.0, 727.1889006044495,
+             0.0, 2358.4836643918093, 542.3063120550441,
+             0.0, 0.0, 1.0]
+    distortion_model: plumb_bob
+    distortion_coefficients:
+      rows: 1
+      cols: 5
+      data: [-0.057584119586761795, 0.1381068803638543,
+             -0.0007332954547880279, -0.0007278700229464399, 0.0]
+    rectification_matrix:
+      rows: 3
+      cols: 3
+      data: [1., 0., 0.,
+             0., 1., 0.,
+             0., 0., 1.]
+    projection_matrix:
+      rows: 3
+      cols: 4
+      data: [2358.137108052918, 0.0, 727.1889006044495, 0.0,
+             0.0, 2358.4836643918093, 542.3063120550441, 0.0,
+             0.0, 0.0, 1.0, 0.0]
+    #12mm
+    # image_width: 1440
+    # image_height: 1080
+    # camera_name: narrow_stereo
+    # camera_matrix:
+    #   rows: 3
+    #   cols: 3
+    #   data: [3655.11292,    0.     ,  748.66803,
+    #             0.     , 3648.34439,  556.97683,
+    #             0.     ,    0.     ,    1.     ]
+    # distortion_model: plumb_bob
+    # distortion_coefficients:
+    #   rows: 1
+    #   cols: 5
+    #   data: [-0.058763, 1.430269, 0.001191, 0.001641, 0.000000]
+    # rectification_matrix:
+    #   rows: 3
+    #   cols: 3
+    #   data: [1., 0., 0.,
+    #          0., 1., 0.,
+    #          0., 0., 1.]
+    # projection_matrix:
+    #   rows: 3
+    #   cols: 4
+    #   data: [3659.22949,    0.     ,  748.71496,    0.     ,
+    #             0.     , 3652.02661,  556.81908,    0.     ,
+    #             0.     ,    0.     ,    1.     ,    0.     ]
+
+armor_omni:
+  fps: 60.0
+  max_infer_num: 3
+  armor_detector:
+    armor_infer:
+      model_type: tup
+      conf_threshold: 0.2
+    net_detector:
+      backend: openvino
+      openvino:
+        model_path: ${ROOT_DIR}/model/opt-1208-001.onnx
+        device_name: "GPU"
+        perf_mode: "THROUGHPUT"
+        # priority: "HIGH"
+        # scheduling_core_type: "PCORE_ONLY"
+        execution_mode: "PERFORMANCE"
+        infer_request_buffer_num: 10
+      tensorrt:
+        model_path: ${ROOT_DIR}/model/opt-1208-001.onnx
+        copy_context_num: 3
+        min_free_mem_ratio: 0.1
+        use_cuda_preproces: true
+    number_classifier:
+      enable: true
+      model_path: ${ROOT_DIR}/model/mlp.onnx
+      label_path: ${ROOT_DIR}/model/label.txt
+    color_classifier:
+      enable: true
+      diff_threshold: 20.0
+  armor_tracker:
+    lost_time_thres: 0.5
+    tracking_thres: 3
+    match_gate_at_1m: 500.0
+    match_gate_not_all_init_at_1m: 3000.0
+    qxyz_common: [20.0, 20.0, 1.0]
+    qyaw_common: 100.0
+    qxyz_output: [10.0, 10.0, 0.5]
+    qyaw_output: 0.01
+    q_r: 0.0000001
+    q_l: 0.0000001
+    q_h: 0.0000001
+    q_outpost_dz: 0.5
+    r_sigma_px_by_length_ratio: 0.2
+    r_sigma_length_by_length_ratio: 0.5
+    r_sigma_angle: 0.5
+    r_sigma_armor_lights_depth_diff: 0.1
+    esekf_iter_num: 1
+  camera0:
+    uvc_camera:
+      device_name: "/dev/v4l/by-path/pci-0000:00:14.0-usb-0:2.4:1.0-video-index0"
+      fps: 30
+      width: 1280
+      height: 720
+      exposure: 50
+      gain: 10.0
+      gamma: 100
+    camera_info:
+      image_width: 1440
+      image_height: 1080
+      camera_name: narrow_stereo
+      camera_matrix:
+        rows: 3
+        cols: 3
+        data: [759.73071, 0.0, 336.19053, 0.0, 761.16771, 231.83002, 0.0, 0.0, 1.0     ]
+      distortion_model: plumb_bob
+      distortion_coefficients:
+        rows: 1
+        cols: 5
+        data: [0.000281, 0.144018, 0.005509, -0.004330, 0.0]
+      rectification_matrix:
+        rows: 3
+        cols: 3
+        data: [1., 0., 0.,
+              0., 1., 0.,
+              0., 0., 1.]
+      projection_matrix:
+        rows: 3
+        cols: 4
+        data: [1793.54229,    0.     ,  730.67194,    0.     ,
+                  0.     , 1794.48784,  529.46193,    0.     ,
+                  0.     ,    0.     ,    1.     ,    0.     ]
+  camera1:
+    uvc_camera:
+      device_name: "/dev/v4l/by-path/pci-0000:00:14.0-usb-0:2.1:1.0-video-index0"
+      fps: 30
+      width: 1280
+      height: 720
+      exposure: 50
+      gain: 10.0
+      gamma: 100
+    camera_info:
+      image_width: 1440
+      image_height: 1080
+      camera_name: narrow_stereo
+      camera_matrix:
+        rows: 3
+        cols: 3
+        data: [759.73071, 0.0, 336.19053, 0.0, 761.16771, 231.83002, 0.0, 0.0, 1.0     ]
+      distortion_model: plumb_bob
+      distortion_coefficients:
+        rows: 1
+        cols: 5
+        data: [0.000281, 0.144018, 0.005509, -0.004330, 0.0]
+      rectification_matrix:
+        rows: 3
+        cols: 3
+        data: [1., 0., 0.,
+              0., 1., 0.,
+              0., 0., 1.]
+      projection_matrix:
+        rows: 3
+        cols: 4
+        data: [1793.54229,    0.     ,  730.67194,    0.     ,
+                  0.     , 1794.48784,  529.46193,    0.     ,
+                  0.     ,    0.     ,    1.     ,    0.     ]
+uvc_camera_test:
+  uvc_camera:
+      device_name: ""
+      fps: 30
+      width: 1280
+      height: 720
+      exposure: 50
+      gain: 10.0
+      gamma: 100
+  camera_info:
+      image_width: 1440
+      image_height: 1080
+      camera_name: narrow_stereo
+      camera_matrix:
+        rows: 3
+        cols: 3
+        data: [759.73071, 0.0, 336.19053, 0.0, 761.16771, 231.83002, 0.0, 0.0, 1.0     ]
+      distortion_model: plumb_bob
+      distortion_coefficients:
+        rows: 1
+        cols: 5
+        data: [0.000281, 0.144018, 0.005509, -0.004330, 0.0]
+      rectification_matrix:
+        rows: 3
+        cols: 3
+        data: [1., 0., 0.,
+              0., 1., 0.,
+              0., 0., 1.]
+      projection_matrix:
+        rows: 3
+        cols: 4
+        data: [1793.54229,    0.     ,  730.67194,    0.     ,
+                  0.     , 1794.48784,  529.46193,    0.     ,
+                  0.     ,    0.     ,    1.     ,    0.     ]
+
+
+
+brain:
+  enable: true
+  mode: home
+
+  home:
+    go_home_hp_ratio: 0.4
+    home_bullet_num: 10
+    start_in_referee_map:
+      t: [3.3, 8, -1.6]
+      R: [1.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,1.0]
+  dog:
+    go_home_hp_ratio: 0.4
+    home_bullet_num: 10
+    start_in_referee_map:
+      t: [3.3, 8, -1.6]
+      R: [1.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,1.0]

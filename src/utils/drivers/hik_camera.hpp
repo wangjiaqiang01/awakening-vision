@@ -77,7 +77,7 @@ public:
                 const auto half_exposure =
                     std::chrono::microseconds(static_cast<long>(get_ExposureTime() / 2));
 
-                frame.timestamp = current_time - half_exposure;
+                frame.timestamp = current_time - half_exposure - camera_transport_delay_;
                 auto img_frame = to_image_frame(frame);
                 scheduler_ref_.runtime_push_source<IO>(
                     source_snapshot_id_,
@@ -235,5 +235,6 @@ public:
     Scheduler& scheduler_ref_;
     std::thread daemon_thread_;
     bool use_cuda_cvt_ = false;
+    std::chrono::microseconds camera_transport_delay_ { 0 };
 };
 } // namespace awakening
