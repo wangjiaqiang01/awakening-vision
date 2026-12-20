@@ -46,12 +46,12 @@ serial:
   # 哨兵（IMU 安装 .Pitch = 0）实机验证为 -1；IMU 倒装的车（如六轮步兵 .Pitch = 180）应改为 1。
   # 首次上车先小角度点动：云台朝反方向走就取反，改这里即可，无需重新编译。
   # 手眼 R 已补偿遥测 yaw 的 180 度零位差；发送端不再额外加 180 度。
-  pitch_sign: -1
+  pitch_sign: 1
   # 本车固件 pitch 与 TF 方向相反，运行和标定姿态副本均取反，二者必须一致。
   # Telemetry RX 为固件原始值；网页/Plot 的 gimbal_pitch 与 cmd.pitch 统一为抬头为正，可直接比较；实际下发不变。
   telemetry_pitch_sign: -1
   # 台架调试总开火开关：true 时无论 fire_advice 如何都下发 fire=0。查完角度记得改回 false。
-  fire_disabled: true
+  fire_disabled: false
 # IMU 时间戳相对图像时间戳的偏移（us）：packet_time = rx_time - serial_send_to_image_microseconds。
 # 负值把 IMU 往后移以补偿相机读出 + USB3 传输延迟（与 omni.yaml=-2500 / leg.yaml=-6000 同方向）；
 # 2026-12-13 +19000us 实验作废：该值来自固定靶模型误用于旋转靶数据，圆周拟合证明该数据时延信噪比不足，无法定标，回退旧值待实车固定靶快摇重标。
@@ -203,6 +203,10 @@ armor_tracker:
   # 仅降低 EKF 测量更新率，detector 仍按原帧率跑；用于模拟同济 20Hz 观测。
   ekf_update_stride: 1
 
+  # 重装专用：仅当本帧有效装甲板观测数 >=2 时才更新靶车中心平移速度（VCX/VCY/VCZ）。
+  # 避免一块倾斜/未固定的装甲板单独匹配时把中心速度拉飞，导致后续按飞行时间预测出 yaw 尖峰。
+  center_vel_update_min_match_count: 2
+
   # 装甲板关联代价门限：普通状态100，未完全初始化状态200。
   armor_match_gate: 100.0
   armor_match_gate_not_all_init: 200.0
@@ -243,13 +247,9 @@ very_aimer:
   type: limit
   # 重装发射头惯性大：下发 yaw 锁车体中心，pitch 仍按装甲板弹道解算
   lock_center_yaw: true
-  # 降频门控：保持当前下发中心，误差连续超阈值才跟正，跟正后最小保持一段时间
-  # 死区按 3m 处 13x10cm 装甲板可命中窗口近似（yaw ±1°，pitch ±0.8°）
-  low_rate_gate_enable: true
-  low_rate_gate_yaw_deadband_deg: 1.0
-  low_rate_gate_pitch_deadband_deg: 0.8
-  low_rate_gate_trigger_frames: 3
-  low_rate_gate_min_hold_ms: 5000
+  # 重装专用输出门控已移到下面 heavy_output（只由 heavy_engineer.cpp 实现）。
+  # 共用 very_aimer 的 low_rate_gate 在重装里关闭，避免双重门控/this_id 每帧重置。
+  low_rate_gate_enable: false
   # MPC 轨迹复用与取点模式（仅 type: mpc 时生效）：
   #   vision_d  = 帧驱动 plan 循环（无 1000Hz 定时），不复用旧轨迹，start_at_now 前向窗口 + 滞后前推 + k=1 外推 1 步（dt=0.01s 即 +20ms）
   #   awakening = 原版 1000Hz solver，居中窗口 + is_same 轨迹复用 + time_in_traj 线性插值
@@ -259,7 +259,7 @@ very_aimer:
   # 0保持现有行为。不要将同一段延迟再加进 prediction_delay。
   gimbal_response_delay_ms: 0
   base_yaw_offset: 0.3
-  base_pitch_offset: 2
+  base_pitch_offset: -1.5
   # base_yaw_offset: -0.0
   # base_pitch_offset: -0.0
   sample_total_time: 1.0
@@ -312,6 +312,40 @@ very_aimer:
   ballistic_trajectory:
     gravity: 9.8
     resistance: 0.001
+
+# 重装专用输出层（仅 heavy_engineer.cpp 生效，不影响 standard/dong）
+heavy_output:
+  # 期望 yaw/pitch 与上一次下发值之差未超过死区时，保持上一次下发值
+  deadband_enable: true
+  yaw_deadband_deg: 1.0
+  pitch_deadband_deg: 0.8
+  # pitch 用最近观测窗口中位数代替瞬时值，每 stay 周期更新一次并保持
+  pitch_median_filter_enable: true
+  pitch_median_window_ms: 200.0
+  pitch_stay_ms: 500.0
+  # 同一跟踪目标下每块装甲板（armor id 0..3）最多触发一次开火脉冲
+  single_shot_per_armor: true
+  # 单次连续 fireflag 保持时长；100Hz 串口下 100ms ≈ 10 帧，避免拨弹盘响应不及
+  fire_pulse_ms: 100.0
+  # 只在装甲板中心区域开火：相对 enable_yaw_diff/enable_pitch_diff 的比例
+  fire_center_window_ratio: 0.35
+  # 触发后允许保持 fireflag 的外圈比例（更大一些，用于吸收微小抖动）
+  fire_center_exit_ratio: 0.6
+  # 同一块装甲板击打后超过该时间允许再次开火（毫秒）
+  single_shot_reset_ms: 2000.0
+  # 连续无有效装甲目标超过该时长，重置“已击打板”记录与死区保持
+  target_lost_reset_ms: 1500.0
+  # 重装专用 yaw 跳变门控：目标 yaw 相对已接受中心突变超过阈值时先保持上一次下发值，
+  # 只有连续稳定 confirm_ms 后才接受；TEMP_LOST/无匹配期间也保持上一次有效 yaw。
+  yaw_jump_gate_enable: true
+  yaw_jump_threshold_deg: 2.0
+  yaw_jump_confirm_ms: 150.0
+  yaw_jump_stable_tol_deg: 0.5
+  yaw_jump_hold_on_temp_lost: true
+  # 重装专用 yaw 中位数滤波：对通过跳变门控的中心 yaw 取最近 500ms 中位数；
+  # 保留短暂的正常慢速变化，同时压掉观测端残余的短时尖峰。
+  yaw_median_filter_enable: true
+  yaw_median_window_ms: 500.0
 
 rune_detector:
   max_infer_num: 5
@@ -393,7 +427,7 @@ camera:
     offset_x: 0
     offset_y: 0
     acquisition_frame_rate_enable: true
-    acquisition_frame_rate: 150
+    acquisition_frame_rate: 90
     exposure_time: 3000
     # SDK取帧时刻到实际曝光中点的额外相机/USB传输延迟，单位us。
     # 0保持现有行为；调整后需重标 serial_send_to_image_microseconds。

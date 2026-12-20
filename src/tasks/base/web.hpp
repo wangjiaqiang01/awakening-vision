@@ -29,7 +29,10 @@ struct VisionDebugCtx {
     utils::Locked<cv::Rect2f> expanded;
     utils::Locked<double> avg_latency_ms;
     utils::Locked<GimbalCmd> gimbal_cmd;
+    utils::Locked<int> cmd_fire_advice;
+    utils::Locked<int> cmd_fire_flag;
     utils::Locked<std::pair<double, double>> gimbal_yaw_pitch;
+    utils::Locked<std::pair<double, double>> target_center_yaw_pitch;
     utils::Locked<std::vector<Vec3>> bullet_positions;
     utils::Locked<ISO3> odom_in_camera_cv;
     enum Type { AUTO_AIM, AUTO_BUFF } type = AUTO_AIM;

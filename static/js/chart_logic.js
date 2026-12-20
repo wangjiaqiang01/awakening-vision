@@ -9,6 +9,8 @@ const chartMap = {
   pitch: { label: "Cmd Pitch", color: "#f4b44d" },
   target_yaw: { label: "Target Yaw", color: "#7aa2ff" },
   target_pitch: { label: "Target Pitch", color: "#ef6b73" },
+  center_yaw: { label: "Target Center Yaw", color: "#ffd54f" },
+  center_pitch: { label: "Target Center Pitch", color: "#ba68c8" },
   gimbal_yaw: { label: "Gimbal Yaw", color: "#b18cff" },
   gimbal_pitch: { label: "Gimbal Pitch", color: "#55c7f7" },
   control_v_yaw: { label: "Control V Yaw", color: "#7bd88f" },

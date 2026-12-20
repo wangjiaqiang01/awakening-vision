@@ -18,7 +18,9 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <opencv2/highgui.hpp>
@@ -27,6 +29,7 @@
 #include <sstream>
 #include <string>
 #include <utility>
+#include <vector>
 #ifdef USE_RERUN
     #include "_rerun/recorder.hpp"
     #include "_rerun/tf.hpp"
@@ -140,6 +143,546 @@ struct AutoExposureCfg {
         exposure_max(c["exposure_max"].as<double>()),
         control_interval_ms(c["control_interval_ms"].as<double>()) {}
 };
+// 重装专用输出层：只作用于 heavy_engineer 的装甲板瞄准路径，不改共用 very_aimer/standard。
+// 1) 死区保持：期望 yaw/pitch 相对上一次下发值未超过死区时，保持上一次下发值；
+// 2) 单板单发：同一跟踪目标下，每块装甲板（armor id 0..3）最多触发一次开火脉冲。
+struct HeavyOutputCfg {
+    bool deadband_enable = true;
+    double yaw_deadband_deg = 1.0;
+    double pitch_deadband_deg = 0.8;
+    bool single_shot_per_armor = true;
+    double fire_pulse_ms = 100.0;
+    // 只允许在装甲板中间区域开火（相对 enable_yaw_diff/pitch_diff 的比例）；
+    // 触发后保持一段连续 fireflag，避免 1~2 帧脉冲拨弹盘来不及响应。
+    double fire_center_window_ratio = 0.35;
+    double fire_center_exit_ratio = 0.6;
+    double single_shot_reset_ms = 2000.0;
+    double target_lost_reset_ms = 1500.0;
+    // pitch 用最近窗口的中位数代替瞬时值，并按 stay 周期离散更新，避免死区把噪声锁成上下跳变。
+    bool pitch_median_filter_enable = true;
+    double pitch_median_window_ms = 1000.0;
+    double pitch_stay_ms = 200.0;
+    // yaw 跳变门控：同一目标下目标 yaw 相对已接受值突变超过阈值时先保持上一次下发值，
+    // 只有连续稳定 confirm_ms 后才接受；TEMP_LOST/无匹配期间也保持上一次有效 yaw。
+    bool yaw_jump_gate_enable = true;
+    double yaw_jump_threshold_deg = 2.0;
+    double yaw_jump_confirm_ms = 150.0;
+    double yaw_jump_stable_tol_deg = 0.5;
+    bool yaw_jump_hold_on_temp_lost = true;
+    // yaw 中位数滤波：对已通过跳变门控的中心 yaw 做最近 500ms 滑窗中位数，
+    // 进一步压掉短时观测噪声；真实中心慢速移动仍会通过中位数逐渐体现。
+    bool yaw_median_filter_enable = true;
+    double yaw_median_window_ms = 500.0;
+};
+
+class HeavyOutputController {
+public:
+    explicit HeavyOutputController(const YAML::Node& config) {
+        if (const auto node = config["heavy_output"]) {
+            deadband_enable_ = node["deadband_enable"].as<bool>(deadband_enable_);
+            yaw_deadband_deg_ = node["yaw_deadband_deg"].as<double>(yaw_deadband_deg_);
+            pitch_deadband_deg_ = node["pitch_deadband_deg"].as<double>(pitch_deadband_deg_);
+            single_shot_per_armor_ =
+                node["single_shot_per_armor"].as<bool>(single_shot_per_armor_);
+            fire_pulse_ms_ = node["fire_pulse_ms"].as<double>(fire_pulse_ms_);
+            fire_center_window_ratio_ = node["fire_center_window_ratio"]
+                .as<double>(fire_center_window_ratio_);
+            fire_center_exit_ratio_ =
+                node["fire_center_exit_ratio"].as<double>(fire_center_exit_ratio_);
+            single_shot_reset_ms_ =
+                node["single_shot_reset_ms"].as<double>(single_shot_reset_ms_);
+            target_lost_reset_ms_ =
+                node["target_lost_reset_ms"].as<double>(target_lost_reset_ms_);
+            pitch_median_filter_enable_ =
+                node["pitch_median_filter_enable"].as<bool>(pitch_median_filter_enable_);
+            pitch_median_window_ms_ =
+                node["pitch_median_window_ms"].as<double>(pitch_median_window_ms_);
+            pitch_stay_ms_ =
+                node["pitch_stay_ms"].as<double>(pitch_stay_ms_);
+            yaw_jump_gate_enable_ =
+                node["yaw_jump_gate_enable"].as<bool>(yaw_jump_gate_enable_);
+            yaw_jump_threshold_deg_ =
+                node["yaw_jump_threshold_deg"].as<double>(yaw_jump_threshold_deg_);
+            yaw_jump_confirm_ms_ =
+                node["yaw_jump_confirm_ms"].as<double>(yaw_jump_confirm_ms_);
+            yaw_jump_stable_tol_deg_ =
+                node["yaw_jump_stable_tol_deg"].as<double>(yaw_jump_stable_tol_deg_);
+            yaw_jump_hold_on_temp_lost_ =
+                node["yaw_jump_hold_on_temp_lost"].as<bool>(yaw_jump_hold_on_temp_lost_);
+            yaw_median_filter_enable_ =
+                node["yaw_median_filter_enable"].as<bool>(yaw_median_filter_enable_);
+            yaw_median_window_ms_ =
+                node["yaw_median_window_ms"].as<double>(yaw_median_window_ms_);
+        }
+        if (!std::isfinite(yaw_deadband_deg_) || yaw_deadband_deg_ < 0.0) {
+            yaw_deadband_deg_ = 0.0;
+        }
+        if (!std::isfinite(pitch_deadband_deg_) || pitch_deadband_deg_ < 0.0) {
+            pitch_deadband_deg_ = 0.0;
+        }
+        if (!std::isfinite(fire_pulse_ms_) || fire_pulse_ms_ < 0.0) {
+            fire_pulse_ms_ = 0.0;
+        }
+        if (!std::isfinite(fire_center_window_ratio_)
+            || fire_center_window_ratio_ <= 0.0)
+        {
+            fire_center_window_ratio_ = 0.35;
+        }
+        fire_center_window_ratio_ = std::min(fire_center_window_ratio_, 1.0);
+        if (!std::isfinite(fire_center_exit_ratio_)
+            || fire_center_exit_ratio_ < fire_center_window_ratio_)
+        {
+            fire_center_exit_ratio_ = fire_center_window_ratio_;
+        }
+        fire_center_exit_ratio_ = std::min(fire_center_exit_ratio_, 1.0);
+        if (!std::isfinite(single_shot_reset_ms_) || single_shot_reset_ms_ < 0.0) {
+            single_shot_reset_ms_ = 0.0;
+        }
+        if (!std::isfinite(target_lost_reset_ms_) || target_lost_reset_ms_ < 0.0) {
+            target_lost_reset_ms_ = 0.0;
+        }
+        if (!std::isfinite(pitch_median_window_ms_) || pitch_median_window_ms_ <= 0.0) {
+            pitch_median_window_ms_ = 1000.0;
+        }
+        if (!std::isfinite(pitch_stay_ms_) || pitch_stay_ms_ < 0.0) {
+            pitch_stay_ms_ = 0.0;
+        }
+        if (!std::isfinite(yaw_jump_threshold_deg_) || yaw_jump_threshold_deg_ <= 0.0) {
+            yaw_jump_threshold_deg_ = 2.0;
+        }
+        if (!std::isfinite(yaw_jump_confirm_ms_) || yaw_jump_confirm_ms_ < 0.0) {
+            yaw_jump_confirm_ms_ = 0.0;
+        }
+        if (!std::isfinite(yaw_jump_stable_tol_deg_) || yaw_jump_stable_tol_deg_ < 0.0) {
+            yaw_jump_stable_tol_deg_ = 0.5;
+        }
+        if (!std::isfinite(yaw_median_window_ms_) || yaw_median_window_ms_ <= 0.0) {
+            yaw_median_window_ms_ = 500.0;
+        }
+        AWAKENING_INFO(
+            "heavy_output: deadband={} yaw_db={:.2f} deg pitch_db={:.2f} deg "
+            "pitch_median={} pitch_win={:.0f} ms pitch_stay={:.0f} ms "
+            "single_shot={} pulse={:.0f} ms center_win={:.2f} center_exit={:.2f} "
+            "single_shot_reset={:.0f} ms "
+            "target_lost_reset={:.0f} ms "
+            "yaw_jump_gate={} yaw_jump_thr={:.2f} deg confirm={:.0f} ms "
+            "stable_tol={:.2f} deg temp_lost_hold={} yaw_median={} yaw_median_win={:.0f} ms",
+            deadband_enable_ ? "on" : "off",
+            yaw_deadband_deg_,
+            pitch_deadband_deg_,
+            pitch_median_filter_enable_ ? "on" : "off",
+            pitch_median_window_ms_,
+            pitch_stay_ms_,
+            single_shot_per_armor_ ? "on" : "off",
+            fire_pulse_ms_,
+            fire_center_window_ratio_,
+            fire_center_exit_ratio_,
+            single_shot_reset_ms_,
+            target_lost_reset_ms_,
+            yaw_jump_gate_enable_ ? "on" : "off",
+            yaw_jump_threshold_deg_,
+            yaw_jump_confirm_ms_,
+            yaw_jump_stable_tol_deg_,
+            yaw_jump_hold_on_temp_lost_ ? "on" : "off",
+            yaw_median_filter_enable_ ? "on" : "off",
+            yaw_median_window_ms_
+        );
+    }
+
+    void apply(
+        GimbalCmd& cmd,
+        const auto_aim::ArmorTarget& target,
+        bool fire_allowed,
+        const TimePoint& now
+    ) noexcept {
+        if (!cmd.appear || !cmd.is_valid()) {
+            cmd.fire_advice = false;
+            return;
+        }
+
+        // 目标短暂丢失（TEMP_LOST）不清记录；超过阈值才视为新目标重新计数。
+        if (has_last_valid_
+            && elapsed_ms(now, last_valid_) > target_lost_reset_ms_)
+        {
+            reset_tracking_state();
+        }
+        last_valid_ = now;
+        has_last_valid_ = true;
+
+        const int target_number = static_cast<int>(target.target_number);
+        if (last_target_number_ >= 0 && target_number != last_target_number_) {
+            reset_tracking_state();
+        }
+        last_target_number_ = target_number;
+
+        const double raw_yaw_deg = cmd.yaw;
+        const double raw_pitch_deg = cmd.pitch;
+        const bool tracker_temp_lost =
+            target.track_state.tracker_state == auto_aim::ArmorTarget::TrackState::TEMP_LOST
+            || target.last_match_count <= 0;
+        bool yaw_blocked_by_gate = false;
+        const bool yaw_update_allowed = has_held_
+            ? gate_yaw_update(raw_yaw_deg, tracker_temp_lost, now, yaw_blocked_by_gate)
+            : true;
+        double desired_yaw_deg = raw_yaw_deg;
+        if (yaw_median_filter_enable_ && yaw_update_allowed) {
+            yaw_history_.emplace_back(now, raw_yaw_deg);
+            while (!yaw_history_.empty()
+                   && elapsed_ms(now, yaw_history_.front().first) > yaw_median_window_ms_)
+            {
+                yaw_history_.pop_front();
+            }
+            while (yaw_history_.size() > 4000) {
+                yaw_history_.pop_front();
+            }
+            desired_yaw_deg = yaw_history_median(raw_yaw_deg);
+        }
+
+        if (cmd.select_id != last_select_id_) {
+            pitch_history_.clear();
+            has_last_pitch_update_ = false;
+            pulse_active_ = false;
+            last_select_id_ = cmd.select_id;
+        }
+        if (deadband_enable_ && pitch_median_filter_enable_) {
+            pitch_history_.emplace_back(now, raw_pitch_deg);
+            while (!pitch_history_.empty()
+                   && elapsed_ms(now, pitch_history_.front().first) > pitch_median_window_ms_)
+            {
+                pitch_history_.pop_front();
+            }
+            while (pitch_history_.size() > 2000) {
+                pitch_history_.pop_front();
+            }
+        }
+
+        if (!has_held_) {
+            has_held_ = true;
+            held_yaw_deg_ = desired_yaw_deg;
+            accepted_yaw_deg_ = raw_yaw_deg;
+            has_accepted_yaw_ = true;
+            yaw_jump_pending_ = false;
+            held_pitch_deg_ = raw_pitch_deg;
+            if (deadband_enable_ && pitch_median_filter_enable_) {
+                last_pitch_update_ = now;
+                has_last_pitch_update_ = true;
+            }
+        } else {
+            if (yaw_update_allowed) {
+                const double yaw_err = std::abs(
+                    angles::shortest_angular_distance_degrees(held_yaw_deg_, desired_yaw_deg)
+                );
+                if (yaw_err > yaw_deadband_deg_) {
+                    held_yaw_deg_ = desired_yaw_deg;
+                }
+            }
+            if (deadband_enable_ && pitch_median_filter_enable_) {
+                // 按 stay 周期更新一次：取最近一段观测窗口的中位数，hold 期间保持不变。
+                if (!has_last_pitch_update_ || pitch_stay_ms_ <= 0.0
+                    || elapsed_ms(now, last_pitch_update_) >= pitch_stay_ms_)
+                {
+                    held_pitch_deg_ = pitch_history_median();
+                    last_pitch_update_ = now;
+                    has_last_pitch_update_ = true;
+                }
+            } else {
+                const double pitch_err = std::abs(
+                    angles::shortest_angular_distance_degrees(held_pitch_deg_, raw_pitch_deg)
+                );
+                if (pitch_err > pitch_deadband_deg_) {
+                    held_pitch_deg_ = raw_pitch_deg;
+                }
+            }
+        }
+        if (deadband_enable_) {
+            cmd.yaw = held_yaw_deg_;
+            cmd.pitch = held_pitch_deg_;
+            // 保持/离散跳步不再叠加 v/a 前馈，避免重装云台被额外激励。
+            cmd.v_yaw = 0.0;
+            cmd.v_pitch = 0.0;
+            cmd.a_yaw = 0.0;
+            cmd.a_pitch = 0.0;
+        } else if (yaw_median_filter_enable_ && yaw_update_allowed) {
+            // 关闭死区时仍输出中位数滤波后的 yaw；拒绝期间保持上一次有效值。
+            cmd.yaw = desired_yaw_deg;
+        } else if (yaw_blocked_by_gate) {
+            // 即使关闭死区，yaw 跳变门控拒绝时也必须保持上一次有效下发值。
+            cmd.yaw = held_yaw_deg_;
+        }
+
+        if (pulse_active_ && now >= pulse_end_) {
+            pulse_active_ = false;
+        }
+        if (!fire_allowed) {
+            pulse_active_ = false;
+            cmd.fire_advice = false;
+            return;
+        }
+
+        const int armor_count = auto_aim::armor_num_by_armor_class(target.target_number);
+        const int plate_id = cmd.select_id;
+        const bool plate_valid = plate_id >= 0 && plate_id < armor_count && plate_id < 32;
+        const double yaw_err_deg = std::abs(
+            angles::shortest_angular_distance_degrees(cmd.yaw, cmd.target_yaw)
+        );
+        const double pitch_err_deg = std::abs(
+            angles::shortest_angular_distance_degrees(cmd.pitch, cmd.target_pitch)
+        );
+        const bool aligned = plate_valid
+            && yaw_err_deg <= cmd.enable_yaw_diff * fire_center_window_ratio_
+            && pitch_err_deg <= cmd.enable_pitch_diff * fire_center_window_ratio_;
+        const bool still_in_fire_window = plate_valid
+            && yaw_err_deg <= cmd.enable_yaw_diff * fire_center_exit_ratio_
+            && pitch_err_deg <= cmd.enable_pitch_diff * fire_center_exit_ratio_;
+
+        if (!single_shot_per_armor_) {
+            cmd.fire_advice = cmd.fire_advice && aligned;
+            return;
+        }
+
+        if (pulse_active_) {
+            // 触发后连续保持 fireflag，期间若已明显偏离中间窗口则提前结束，保证精度。
+            if (still_in_fire_window) {
+                cmd.fire_advice = true;
+                return;
+            }
+            pulse_active_ = false;
+            cmd.fire_advice = false;
+            return;
+        }
+
+        // 单板单发锁按每块板独立计时，超过 single_shot_reset_ms 后允许再次击打该板。
+        if (single_shot_reset_ms_ > 0.0) {
+            for (int i = 0; i < armor_count && i < 32; ++i) {
+                if (((fired_mask_ >> i) & 1U) != 0
+                    && elapsed_ms(now, plate_fired_at_[i]) >= single_shot_reset_ms_)
+                {
+                    fired_mask_ &= ~(1U << i);
+                }
+            }
+        }
+
+        const bool already_fired = plate_valid && ((fired_mask_ >> plate_id) & 1U) != 0;
+        if (plate_valid && aligned && !already_fired && cmd.fire_advice) {
+            fired_mask_ |= (1U << plate_id);
+            plate_fired_at_[plate_id] = now;
+            const auto pulse_duration = std::chrono::duration_cast<TimePoint::duration>(
+                std::chrono::duration<double, std::milli>(fire_pulse_ms_)
+            );
+            pulse_active_ = fire_pulse_ms_ > 0.0;
+            pulse_end_ = now + pulse_duration;
+            cmd.fire_advice = true;
+            AWAKENING_INFO(
+                "heavy_output: single shot plate={} yaw_err={:.2f} deg pitch_err={:.2f} deg "
+                "fired_mask=0x{:x} ({}/{})",
+                plate_id,
+                yaw_err_deg,
+                pitch_err_deg,
+                fired_mask_,
+                __builtin_popcount(fired_mask_),
+                armor_count
+            );
+        } else {
+            cmd.fire_advice = false;
+        }
+    }
+
+private:
+    bool gate_yaw_update(
+        double raw_yaw_deg,
+        bool tracker_temp_lost,
+        const TimePoint& now,
+        bool& blocked
+    ) noexcept {
+        blocked = false;
+        if (!yaw_jump_gate_enable_ || !has_accepted_yaw_ || !has_held_) {
+            return true;
+        }
+        if (yaw_jump_hold_on_temp_lost_ && tracker_temp_lost) {
+            yaw_jump_pending_ = false;
+            blocked = true;
+            log_yaw_jump_hold("temp_lost", raw_yaw_deg, now);
+            return false;
+        }
+
+        const double delta = std::abs(
+            angles::shortest_angular_distance_degrees(accepted_yaw_deg_, raw_yaw_deg)
+        );
+        if (!yaw_jump_pending_) {
+            if (delta <= yaw_jump_threshold_deg_) {
+                // 正常变化：逐步更新已接受中心，不改变原有死区跟随逻辑。
+                accepted_yaw_deg_ = raw_yaw_deg;
+                return true;
+            }
+            start_yaw_jump_pending(raw_yaw_deg, now);
+            blocked = true;
+            log_yaw_jump_hold("jump_rejected", raw_yaw_deg, now);
+            return false;
+        }
+
+        const double pending_dev = std::abs(
+            angles::shortest_angular_distance_degrees(yaw_jump_center_deg_, raw_yaw_deg)
+        );
+        if (delta <= yaw_jump_threshold_deg_) {
+            // 尖峰回来了，取消待确认值。
+            yaw_jump_pending_ = false;
+            accepted_yaw_deg_ = raw_yaw_deg;
+            return true;
+        }
+        if (pending_dev > yaw_jump_stable_tol_deg_) {
+            // 候选值在确认窗口内不稳定，重新开始计时。
+            start_yaw_jump_pending(raw_yaw_deg, now);
+            blocked = true;
+            return false;
+        }
+        if (elapsed_ms(now, yaw_jump_start_) >= yaw_jump_confirm_ms_) {
+            accepted_yaw_deg_ = raw_yaw_deg;
+            yaw_jump_pending_ = false;
+            AWAKENING_INFO(
+                "heavy_output: yaw jump confirmed new_yaw={:.2f} deg (held_yaw={:.2f} deg)",
+                raw_yaw_deg,
+                held_yaw_deg_
+            );
+            return true;
+        }
+        blocked = true;
+        return false;
+    }
+
+    void start_yaw_jump_pending(double raw_yaw_deg, const TimePoint& now) noexcept {
+        yaw_jump_pending_ = true;
+        yaw_jump_start_ = now;
+        yaw_jump_center_deg_ = raw_yaw_deg;
+    }
+
+    void log_yaw_jump_hold(
+        const char* reason,
+        double raw_yaw_deg,
+        const TimePoint& now
+    ) noexcept {
+        if (has_yaw_gate_log_ && elapsed_ms(now, last_yaw_gate_log_) < 500.0) {
+            return;
+        }
+        has_yaw_gate_log_ = true;
+        last_yaw_gate_log_ = now;
+        AWAKENING_INFO(
+            "heavy_output: yaw gate hold reason={} raw_yaw={:.2f} deg accepted_yaw={:.2f} deg "
+            "held_yaw={:.2f} deg",
+            reason,
+            raw_yaw_deg,
+            accepted_yaw_deg_,
+            held_yaw_deg_
+        );
+    }
+
+    void reset_tracking_state() noexcept {
+        has_held_ = false;
+        has_accepted_yaw_ = false;
+        accepted_yaw_deg_ = 0.0;
+        yaw_jump_pending_ = false;
+        yaw_jump_start_ = {};
+        yaw_jump_center_deg_ = 0.0;
+        yaw_history_.clear();
+        fired_mask_ = 0;
+        plate_fired_at_.fill(TimePoint {});
+        pitch_history_.clear();
+        last_select_id_ = -1;
+        has_last_pitch_update_ = false;
+        pulse_active_ = false;
+    }
+
+    double pitch_history_median() const noexcept {
+        if (pitch_history_.empty()) {
+            return held_pitch_deg_;
+        }
+        std::vector<double> values;
+        values.reserve(pitch_history_.size());
+        for (const auto& [_, value]: pitch_history_) {
+            values.push_back(value);
+        }
+        const std::size_t mid = values.size() / 2;
+        std::nth_element(values.begin(), values.begin() + mid, values.end());
+        const double hi = values[mid];
+        if ((values.size() & 1U) != 0) {
+            return hi;
+        }
+        const double lo = *std::max_element(values.begin(), values.begin() + mid);
+        return 0.5 * (lo + hi);
+    }
+
+    double yaw_history_median(double fallback) const noexcept {
+        if (yaw_history_.empty()) {
+            return fallback;
+        }
+        // 先以最新样本为参考做角度解缠，避免 ±180° 附近直接取中位数出错。
+        const double ref = yaw_history_.back().second;
+        std::vector<double> offsets;
+        offsets.reserve(yaw_history_.size());
+        for (const auto& [_, value]: yaw_history_) {
+            offsets.push_back(
+                angles::shortest_angular_distance_degrees(ref, value)
+            );
+        }
+        const std::size_t mid = offsets.size() / 2;
+        std::nth_element(offsets.begin(), offsets.begin() + mid, offsets.end());
+        const double hi = offsets[mid];
+        double med_offset = hi;
+        if ((offsets.size() & 1U) == 0) {
+            const double lo =
+                *std::max_element(offsets.begin(), offsets.begin() + mid);
+            med_offset = 0.5 * (lo + hi);
+        }
+        return angles::normalize_degrees(ref + med_offset);
+    }
+
+    static double elapsed_ms(const TimePoint& now, const TimePoint& then) noexcept {
+        return std::chrono::duration<double, std::milli>(now - then).count();
+    }
+
+    bool deadband_enable_ = true;
+    double yaw_deadband_deg_ = 1.0;
+    double pitch_deadband_deg_ = 0.8;
+    bool single_shot_per_armor_ = true;
+    double fire_pulse_ms_ = 100.0;
+    double fire_center_window_ratio_ = 0.35;
+    double fire_center_exit_ratio_ = 0.6;
+    double single_shot_reset_ms_ = 2000.0;
+    double target_lost_reset_ms_ = 1500.0;
+    bool pitch_median_filter_enable_ = true;
+    double pitch_median_window_ms_ = 1000.0;
+    double pitch_stay_ms_ = 200.0;
+    bool yaw_jump_gate_enable_ = true;
+    double yaw_jump_threshold_deg_ = 2.0;
+    double yaw_jump_confirm_ms_ = 150.0;
+    double yaw_jump_stable_tol_deg_ = 0.5;
+    bool yaw_jump_hold_on_temp_lost_ = true;
+    bool yaw_median_filter_enable_ = true;
+    double yaw_median_window_ms_ = 500.0;
+
+    bool has_held_ = false;
+    double held_yaw_deg_ = 0.0;
+    double held_pitch_deg_ = 0.0;
+    bool has_accepted_yaw_ = false;
+    double accepted_yaw_deg_ = 0.0;
+    bool yaw_jump_pending_ = false;
+    TimePoint yaw_jump_start_ {};
+    double yaw_jump_center_deg_ = 0.0;
+    bool has_yaw_gate_log_ = false;
+    TimePoint last_yaw_gate_log_ {};
+    int last_target_number_ = -1;
+    int last_select_id_ = -1;
+    bool has_last_valid_ = false;
+    TimePoint last_valid_ {};
+    std::deque<std::pair<TimePoint, double>> pitch_history_;
+    std::deque<std::pair<TimePoint, double>> yaw_history_;
+    TimePoint last_pitch_update_ {};
+    bool has_last_pitch_update_ = false;
+    std::uint32_t fired_mask_ = 0;
+    std::array<TimePoint, 32> plate_fired_at_ {};
+    bool pulse_active_ = false;
+    TimePoint pulse_end_ {};
+};
+
 bool is_web_running() {
     static std::atomic<bool> cached { true };
     utils::dt_once(
@@ -310,6 +853,10 @@ int main(int argc, char** argv) {
     auto_aim::ArmorTracker armor_tracker(config["armor_tracker"]);
     auto_aim::AutoAimFsmController auto_aim_fsm_controller(config["auto_aim_fsm"]);
     auto_aim::VeryAimer very_aimer(config["very_aimer"]);
+    // Plot only: 计算“瞄准靶车中心”的 yaw/pitch 诊断曲线（与 VeryAimer 相同的弹道+偏置变换）。
+    auto center_ballistic =
+        BallisticTrajectory::create(config["very_aimer"]["ballistic_trajectory"]);
+    HeavyOutputController heavy_output(config);
     auto_buff::RuneDetector rune_detector(config["rune_detector"]);
     auto_buff::RuneTracker rune_tracker(config["rune_tracker"]);
     auto_buff::RuneAimer rune_aimer(config["rune_aimer"]);
@@ -962,6 +1509,8 @@ int main(int argc, char** argv) {
             .appear = false,
         };
         int command_target_key = -1;
+        // Final serial-facing fire flag after tracking/guard/global fire disable.
+        int tx_fire_flag = 0;
         const auto solver_tf_now = Clock::now() - serial_tf_offset;
         auto shoot_in_gimbal_odom =
             tf->pose_a_in_b(SimpleFrame::SHOOT, SimpleFrame::GIMBAL_ODOM, solver_tf_now);
@@ -978,6 +1527,9 @@ int main(int argc, char** argv) {
                 shoot_in_gimbal_odom,
                 gimbal_in_gimbal_odom
             );
+            if (cmd.appear && cmd.is_valid()) {
+                heavy_output.apply(cmd, a_target, !fire_disabled, Clock::now());
+            }
 
         } else if (solver_gimbal_pose_ok && r_target.check()) {
             command_target_key = 1000;
@@ -1093,9 +1645,9 @@ int main(int argc, char** argv) {
                 }
 
                 sample.cmd_yaw_deg = cmd.yaw;
-                sample.cmd_pitch_deg = -cmd.pitch; // 展示层统一抬头为正，实际下发不变
+                sample.cmd_pitch_deg = cmd.pitch;
                 sample.target_yaw_deg = cmd.target_yaw;
-                sample.target_pitch_deg = -cmd.target_pitch;
+                sample.target_pitch_deg = cmd.target_pitch;
                 if (a_target.check()) {
                     const auto& target_state = a_target.get_target_state();
                     const auto target_pos = target_state.pos();
@@ -1123,8 +1675,8 @@ int main(int argc, char** argv) {
                 );
                 sample.cmd_v_yaw = cmd.v_yaw;
                 sample.cmd_a_yaw = cmd.a_yaw;
-                sample.cmd_v_pitch = -cmd.v_pitch;
-                sample.cmd_a_pitch = -cmd.a_pitch;
+                sample.cmd_v_pitch = cmd.v_pitch;
+                sample.cmd_a_pitch = cmd.a_pitch;
 
                 sample.select_id = cmd.select_id;
                 sample.target_number = static_cast<int>(a_target.target_number);
@@ -1301,6 +1853,7 @@ int main(int argc, char** argv) {
                 VisionCommandGuard::State::NoTarget;
             static TimePoint last_command_log;
             const bool fire_request = guarded.tracking && guarded.fire;
+            tx_fire_flag = fire_request ? 1 : 0;
             const bool command_state_changed = first_command_log
                 || command_accepted != last_command_accepted
                 || guarded.tracking != last_tracking || fire_request != last_fire_request
@@ -1388,14 +1941,16 @@ int main(int argc, char** argv) {
         cmd.aim_point.transform(old_in_camera_cv, std::to_underlying(SimpleFrame::CAMERA_CV));
         if (dbg) {
             // 仅开 --plot 时没有 Web 前端也必须更新，否则曲线里的 yaw/pitch/控制量全是常数。
-            // Web/Plot 展示统一为抬头为正；VeryAimer 内部是 rpy pitch，故只在展示副本取反。
+            // Web/Plot 使用与下发/串口遥测一致的 pitch 符号，不再对 pitch 取反。
             // 不修改 cmd 本体，serial 的实际 yaw/pitch/v/a 下发保持原样。
             auto display_cmd = cmd;
-            display_cmd.pitch = -cmd.pitch;
-            display_cmd.target_pitch = -cmd.target_pitch;
-            display_cmd.v_pitch = -cmd.v_pitch;
-            display_cmd.a_pitch = -cmd.a_pitch;
+            display_cmd.pitch = cmd.pitch;
+            display_cmd.target_pitch = cmd.target_pitch;
+            display_cmd.v_pitch = cmd.v_pitch;
+            display_cmd.a_pitch = cmd.a_pitch;
             dbg->gimbal_cmd.set(display_cmd);
+            dbg->cmd_fire_advice.set(cmd.fire_advice ? 1 : 0);
+            dbg->cmd_fire_flag.set(tx_fire_flag);
         }
     };
     runtime::FramePlanLoop plan_loop(plan_signal);
@@ -1459,6 +2014,47 @@ int main(int argc, char** argv) {
                 auto gimbal_yaw_pitch =
                     std::make_pair(angles::to_degrees(rpy[2]), -angles::to_degrees(rpy[1]));
                 dbg->gimbal_yaw_pitch.set(gimbal_yaw_pitch);
+                // 靶车中心瞄准角诊断：位置取预测后的 target_state.pos()，再按 VeryAimer 的
+                // 弹道解算 + base offset + shoot->gimbal 变换，得到与 cmd.target_yaw/pitch 同口径的曲线。
+                std::pair<double, double> center_yaw_pitch { 0.0, 0.0 };
+                if (__armor_target.check()) {
+                    auto center_state = __armor_target.get_target_state();
+                    center_state.predict(Clock::now(), __armor_target.target_number);
+                    const auto shoot_in_gimbal_odom = tf->pose_a_in_b(
+                        SimpleFrame::SHOOT,
+                        SimpleFrame::GIMBAL_ODOM,
+                        Clock::now() - serial_tf_offset
+                    );
+                    const Vec3 p =
+                        center_state.pos() - shoot_in_gimbal_odom.translation();
+                    if (const auto pitch_opt =
+                            center_ballistic->solve_pitch(p, bullet_speed);
+                        pitch_opt.has_value())
+                    {
+                        const auto [yaw_offset, pitch_offset] =
+                            very_aimer.get_yaw_pitch_offset();
+                        const double desired_shoot_yaw =
+                            std::atan2(p.y(), p.x()) + yaw_offset;
+                        const auto desired_shoot = utils::rpy2matrix(Vec3(
+                            0.0,
+                            pitch_opt.value() + pitch_offset,
+                            angles::normalize_angle(desired_shoot_yaw)
+                        ));
+                        const Mat3 R_gimbal_shoot =
+                            gimbal_in_gimbal_odom.linear().transpose()
+                            * shoot_in_gimbal_odom.linear();
+                        const auto desired_gimbal =
+                            desired_shoot * R_gimbal_shoot.transpose();
+                        const auto center_rpy = utils::matrix2rpy<double>(
+                            desired_gimbal, utils::RPYOrder::ZYX
+                        );
+                        center_yaw_pitch = {
+                            angles::to_degrees(center_rpy[2]),
+                            angles::to_degrees(center_rpy[1])
+                        };
+                    }
+                }
+                dbg->target_center_yaw_pitch.set(center_yaw_pitch);
                 bullet_pick_up.update(
                     Clock::now(),
                     dbg->gimbal_cmd.get().appear ? dbg->gimbal_cmd.get().fly_time : 0.4

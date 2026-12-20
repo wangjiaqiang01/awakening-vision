@@ -478,6 +478,7 @@ int ArmorTarget::update(
     };
 
     std::vector<bool> used_id(armor_num(), false);
+    int valid_armor_obs_count = 0;
     {
         for (auto& [id, armor]: matched_armors) {
             // 通用防护：更新前先做一次 PnP，0.11m/0.2m 这类物理上不可能的
@@ -501,6 +502,7 @@ int ArmorTarget::update(
             last_match_id = id;
             used_id[id] = true;
             add_uva_obs(armor, id);
+            ++valid_armor_obs_count;
         }
     }
 
@@ -513,7 +515,19 @@ int ArmorTarget::update(
         const bool decimating = cfg.ekf_update_stride > 1;
         const bool apply = !decimating || (ekf_valid_frame_count % cfg.ekf_update_stride == 0);
         if (apply) {
-            target_state.x = esekf->update_multi(obs);
+            const Vec3 pre_center_vel = target_state.vel();
+            auto updated_x = esekf->update_multi(obs);
+            if (cfg.center_vel_update_min_match_count > 1
+                && valid_armor_obs_count < cfg.center_vel_update_min_match_count)
+            {
+                // 单板/少板观测不足以约束靶车中心平移速度：保留观测前的中心速度，
+                // 避免倾角异常的单块装甲板把中心速度瞬间拉飞，进而在命中时刻预测出 yaw 尖峰。
+                updated_x[idx::VCX] = pre_center_vel.x();
+                updated_x[idx::VCY] = pre_center_vel.y();
+                updated_x[idx::VCZ] = pre_center_vel.z();
+                esekf->set_state(updated_x);
+            }
+            target_state.x = updated_x;
             target_state.timestamp = timestamp;
             last_update = timestamp;
             this_id = GLOBAL_ID++;

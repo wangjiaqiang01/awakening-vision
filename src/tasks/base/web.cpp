@@ -580,6 +580,9 @@ struct Web::Impl {
         static double last_yaw = 0.0;
         auto gimbal_yaw_pitch = ctx.gimbal_yaw_pitch.get();
         auto cmd = ctx.gimbal_cmd.get();
+        auto cmd_fire_advice = ctx.cmd_fire_advice.get();
+        auto cmd_fire_flag = ctx.cmd_fire_flag.get();
+        auto target_center_yaw_pitch = ctx.target_center_yaw_pitch.get();
         cmd = cmd.appear ? cmd : last_cmd;
         last_cmd = cmd;
         auto armor_target = ctx.armor_target.get();
@@ -608,6 +611,10 @@ struct Web::Impl {
         d.target_pitch_log.handle_once(cmd.target_pitch);
         d.gimbal_yaw_log.handle_once(un_warp(gimbal_yaw_pitch.first));
         d.gimbal_pitch_log.handle_once(gimbal_yaw_pitch.second);
+        d.center_yaw_log.handle_once(un_warp(target_center_yaw_pitch.first));
+        d.center_pitch_log.handle_once(target_center_yaw_pitch.second);
+        d.cmd_fire_advice_log.handle_once(cmd_fire_advice);
+        d.cmd_fire_flag_log.handle_once(cmd_fire_flag);
         d.control_v_yaw_log.handle_once(cmd.v_yaw);
         d.control_v_pitch_log.handle_once(cmd.v_pitch);
         d.control_a_yaw_log.handle_once(cmd.a_yaw);
@@ -746,6 +753,10 @@ struct Web::Impl {
     X(double, 100, target_pitch) \
     X(double, 100, gimbal_yaw) \
     X(double, 100, gimbal_pitch) \
+    X(double, 100, center_yaw) \
+    X(double, 100, center_pitch) \
+    X(int, 100, cmd_fire_advice) \
+    X(int, 100, cmd_fire_flag) \
     X(double, 100, control_v_yaw) \
     X(double, 100, control_v_pitch) \
     X(double, 100, control_a_yaw) \

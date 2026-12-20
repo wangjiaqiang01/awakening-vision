@@ -16,6 +16,9 @@ struct ArmorTrackerCfg {
     int esekf_iter_num;
     // 选帧开关：1=关闭；N>1 时，每 N 个"本可进入 EKF 的有效观测帧"只真正更新 1 次。
     int ekf_update_stride = 1;
+    // 仅当本帧有效装甲板观测数达到该值时，才允许 EKF 更新靶车中心平移速度。
+    // 默认 1（其他车型行为不变）；重装配置为 2，避免单板倾角异常污染中心速度。
+    int center_vel_update_min_match_count = 1;
     double lost_time_thres;
     double lost_time_thres_outpost;
     int tracking_thres;
@@ -47,6 +50,13 @@ struct ArmorTrackerCfg {
         }
         if (ekf_update_stride < 1) {
             ekf_update_stride = 1;
+        }
+        if (config["center_vel_update_min_match_count"]) {
+            center_vel_update_min_match_count =
+                config["center_vel_update_min_match_count"].as<int>();
+        }
+        if (center_vel_update_min_match_count < 1) {
+            center_vel_update_min_match_count = 1;
         }
         lost_time_thres = config["lost_time_thres"].as<double>();
         lost_time_thres_outpost = config["lost_time_thres_outpost"].as<double>();
