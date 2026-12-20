@@ -6,7 +6,10 @@
 #include "utils/plotter.hpp"
 #include "utils/utils.hpp"
 #include <array>
+#include <cmath>
+#include <limits>
 #include <memory>
+#include <type_traits>
 #include <opencv2/calib3d.hpp>
 #include <opencv2/core/types.hpp>
 #include <opencv2/imgproc.hpp>
@@ -611,8 +614,19 @@ struct Web::Impl {
         d.target_pitch_log.handle_once(cmd.target_pitch);
         d.gimbal_yaw_log.handle_once(un_warp(gimbal_yaw_pitch.first));
         d.gimbal_pitch_log.handle_once(gimbal_yaw_pitch.second);
-        d.center_yaw_log.handle_once(un_warp(target_center_yaw_pitch.first));
-        d.center_pitch_log.handle_once(target_center_yaw_pitch.second);
+        const bool center_yaw_pitch_valid =
+            std::isfinite(target_center_yaw_pitch.first)
+            && std::isfinite(target_center_yaw_pitch.second);
+        d.center_yaw_log.handle_once(
+            center_yaw_pitch_valid
+                ? un_warp(target_center_yaw_pitch.first)
+                : std::numeric_limits<double>::quiet_NaN()
+        );
+        d.center_pitch_log.handle_once(
+            center_yaw_pitch_valid
+                ? target_center_yaw_pitch.second
+                : std::numeric_limits<double>::quiet_NaN()
+        );
         d.cmd_fire_advice_log.handle_once(cmd_fire_advice);
         d.cmd_fire_flag_log.handle_once(cmd_fire_flag);
         d.control_v_yaw_log.handle_once(cmd.v_yaw);
@@ -731,7 +745,20 @@ struct Web::Impl {
         }
         void insert_data(nlohmann::json& _j) {
             std::lock_guard<std::mutex> lock(mtx);
-            _j[name] = log_data;
+            if constexpr (std::is_floating_point_v<T>) {
+                // JSON 不支持 NaN/Inf；用 null 表示无效采样，Web 曲线自然断点，Plot 跳过该点。
+                nlohmann::json arr = nlohmann::json::array();
+                for (const auto& value: log_data) {
+                    if (std::isfinite(value)) {
+                        arr.push_back(value);
+                    } else {
+                        arr.push_back(nullptr);
+                    }
+                }
+                _j[name] = std::move(arr);
+            } else {
+                _j[name] = log_data;
+            }
         }
         void clear() {
             log_data.clear();

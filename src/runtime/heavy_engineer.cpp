@@ -21,6 +21,7 @@
 #include <cmath>
 #include <cstdint>
 #include <deque>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <opencv2/highgui.hpp>
@@ -294,7 +295,7 @@ public:
         const auto_aim::ArmorTarget& target,
         bool fire_allowed,
         const TimePoint& now
-    ) noexcept {
+    ) {
         if (!cmd.appear || !cmd.is_valid()) {
             cmd.fire_advice = false;
             return;
@@ -493,7 +494,7 @@ private:
         bool tracker_temp_lost,
         const TimePoint& now,
         bool& blocked
-    ) noexcept {
+    ) {
         blocked = false;
         if (!yaw_jump_gate_enable_ || !has_accepted_yaw_ || !has_held_) {
             return true;
@@ -559,7 +560,7 @@ private:
         const char* reason,
         double raw_yaw_deg,
         const TimePoint& now
-    ) noexcept {
+    ) {
         if (has_yaw_gate_log_ && elapsed_ms(now, last_yaw_gate_log_) < 500.0) {
             return;
         }
@@ -591,7 +592,7 @@ private:
         pulse_active_ = false;
     }
 
-    double pitch_history_median() const noexcept {
+    double pitch_history_median() const {
         if (pitch_history_.empty()) {
             return held_pitch_deg_;
         }
@@ -610,7 +611,7 @@ private:
         return 0.5 * (lo + hi);
     }
 
-    double yaw_history_median(double fallback) const noexcept {
+    double yaw_history_median(double fallback) const {
         if (yaw_history_.empty()) {
             return fallback;
         }
@@ -2016,7 +2017,13 @@ int main(int argc, char** argv) {
                 dbg->gimbal_yaw_pitch.set(gimbal_yaw_pitch);
                 // 靶车中心瞄准角诊断：位置取预测后的 target_state.pos()，再按 VeryAimer 的
                 // 弹道解算 + base offset + shoot->gimbal 变换，得到与 cmd.target_yaw/pitch 同口径的曲线。
-                std::pair<double, double> center_yaw_pitch { 0.0, 0.0 };
+                // 无有效解时用 NaN 占位，Web/Plot 显示为空缺而不是伪造的 0°。
+                constexpr double invalid_center_angle =
+                    std::numeric_limits<double>::quiet_NaN();
+                std::pair<double, double> center_yaw_pitch {
+                    invalid_center_angle,
+                    invalid_center_angle
+                };
                 if (__armor_target.check()) {
                     auto center_state = __armor_target.get_target_state();
                     center_state.predict(Clock::now(), __armor_target.target_number);

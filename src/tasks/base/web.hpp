@@ -13,6 +13,7 @@
 #include <fcntl.h>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <nlohmann/json.hpp>
 #include <opencv2/core/mat.hpp>
 #include <sys/mman.h>
@@ -32,7 +33,12 @@ struct VisionDebugCtx {
     utils::Locked<int> cmd_fire_advice;
     utils::Locked<int> cmd_fire_flag;
     utils::Locked<std::pair<double, double>> gimbal_yaw_pitch;
-    utils::Locked<std::pair<double, double>> target_center_yaw_pitch;
+    utils::Locked<std::pair<double, double>> target_center_yaw_pitch {
+        std::pair<double, double> {
+            std::numeric_limits<double>::quiet_NaN(),
+            std::numeric_limits<double>::quiet_NaN()
+        }
+    };
     utils::Locked<std::vector<Vec3>> bullet_positions;
     utils::Locked<ISO3> odom_in_camera_cv;
     enum Type { AUTO_AIM, AUTO_BUFF } type = AUTO_AIM;
