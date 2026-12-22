@@ -375,10 +375,11 @@ int ArmorTarget::update(
         ctx.is_left = is_left;
         ctx.normalized = MEASURE_NORMALIZED;
         const auto observation = get_uvl_measurement(top, bottom, camera_info);
-        const auto u_r = [&](const Eigen::Matrix<double, UVLZ_N, 1>& z) {
+        // Capture length by value: top/bottom refer to add_uva_obs's local key_points which dies before update_multi.
+        const double length = cv::norm(top - bottom); //用灯条长短描述位置误差的强度，可以线性可以log
+        const auto u_r = [this, length](const Eigen::Matrix<double, UVLZ_N, 1>& z) {
             Eigen::Matrix<double, UVLZ_N, UVLZ_N> r;
             r.setZero();
-            auto length = cv::norm(top - bottom); //用灯条长短描述位置误差的强度，可以线性可以log
             // length = std::log1p(length * length);
             const double sigma_px = cfg.r_sigma_px_by_length_ratio * length;
             double sigma_x = sigma_px;
@@ -450,10 +451,9 @@ int ArmorTarget::update(
             obs.push_back(esekf->make_obs(
                 observation_diff,
                 measure_diff,
-                [&](const DiffVecZ& z) {
+                [r_sigma = cfg.r_sigma_armor_lights_depth_diff](const DiffVecZ& z) {
                     Eigen::Matrix<double, DIFFZ_N, DIFFZ_N> r;
                     r.setZero();
-                    auto r_sigma = cfg.r_sigma_armor_lights_depth_diff;
                     // / std::abs(z[0] / getArmorWH(target_number).first); //实际触发到这里的情况深度差都不大，这么映射太猛了
                     r(0, 0) = r_sigma * r_sigma / 2.0;
                     return r;
