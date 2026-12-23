@@ -62,6 +62,7 @@ struct HeavyAimer::Impl {
         HeavyAimStrategy strategy = HeavyAimStrategy::SingleOrCenter;
         CenterAxisZMode center_z_mode = CenterAxisZMode::Auto;
         double high_low_z_thresh = -1.0;
+        double lower_pair_hysteresis_m = 0.01;
         double base_yaw_offset_rad = 0.0;
         double base_pitch_offset_rad = 0.0;
         double prediction_delay_s = 0.0;
@@ -109,12 +110,16 @@ struct HeavyAimer::Impl {
                 center_z_mode = CenterAxisZMode::Mean;
             } else if (center_mode_name == "pair") {
                 center_z_mode = CenterAxisZMode::Pair;
+            } else if (center_mode_name == "lower_pair") {
+                center_z_mode = CenterAxisZMode::LowerPair;
             } else {
-                throw std::invalid_argument("heavy_aimer: center_z_mode must be auto, mean, or pair"
+                throw std::invalid_argument(
+                    "heavy_aimer: center_z_mode must be auto, mean, pair, or lower_pair"
                 );
             }
 
             high_low_z_thresh = yaml_value<double>(config, "high_low_z_thresh", -1.0);
+            lower_pair_hysteresis_m = yaml_value<double>(config, "lower_pair_hysteresis_m", 0.01);
             base_yaw_offset_rad =
                 angles::from_degrees(yaml_value<double>(config, "base_yaw_offset", 0.0));
             base_pitch_offset_rad =
@@ -150,6 +155,7 @@ struct HeavyAimer::Impl {
             );
 
             require_finite(high_low_z_thresh, "high_low_z_thresh");
+            require_non_negative(lower_pair_hysteresis_m, "lower_pair_hysteresis_m");
             require_non_negative(prediction_delay_s, "prediction_delay");
             require_non_negative(center_fire_delay_s, "center_fire_delay");
             require_non_negative(fire_delay_spread_s, "fire_delay_spread");
@@ -264,17 +270,41 @@ struct HeavyAimer::Impl {
         double z = 0.0;
     };
 
+    int resolve_active_pair(const ArmorTarget& target) {
+        if (params.center_z_mode != CenterAxisZMode::LowerPair
+            || armor_num_by_armor_class(target.target_number) != 4)
+        {
+            locked_lower_pair_ = -1;
+            return -1;
+        }
+        const auto armors = target.get_target_state().get_armors_pose(target.target_number);
+        if (armors.size() < 4) {
+            locked_lower_pair_ = -1;
+            return -1;
+        }
+        const double z_pair0 = 0.5 * (armors[0].translation().z() + armors[2].translation().z());
+        const double z_pair1 = 0.5 * (armors[1].translation().z() + armors[3].translation().z());
+        const double dz = z_pair1 - z_pair0;
+        if (locked_lower_pair_ < 0) {
+            locked_lower_pair_ = (dz < 0.0) ? 1 : 0;
+        } else if (locked_lower_pair_ == 0 && dz < -params.lower_pair_hysteresis_m) {
+            locked_lower_pair_ = 1;
+        } else if (locked_lower_pair_ == 1 && dz > params.lower_pair_hysteresis_m) {
+            locked_lower_pair_ = 0;
+        }
+        return locked_lower_pair_;
+    }
+
     CenterPoint center_point(
         const armor_point_motion_model::State& state,
         ArmorClass armor_class,
-        const ISO3& shoot_in_gimbal_odom
+        const ISO3& shoot_in_gimbal_odom,
+        int active_pair = -1
     ) const {
         const Vec3 center = state.pos();
         const Vec3 shoot = shoot_in_gimbal_odom.translation();
-        const Vec3 center_from_shoot = center - shoot;
-        const double distance_xy = xy_distance(center_from_shoot);
-        const double center_yaw = std::atan2(center_from_shoot.y(), center_from_shoot.x());
 
+        Vec3 axis_center = center;
         double radius = 0.0;
         double z_ref = center.z();
 
@@ -285,27 +315,42 @@ struct HeavyAimer::Impl {
             radius = 0.0;
             z_ref = center.z();
         } else if (armor_num_by_armor_class(armor_class) == 4) {
-            const double h = state.h();
-            const double threshold = params.high_low_z_thresh > 0.0 ? params.high_low_z_thresh
-                                                                    : 0.5 * params.shooting_range_h;
-
-            bool use_pair = params.center_z_mode == CenterAxisZMode::Pair;
-            if (params.center_z_mode == CenterAxisZMode::Auto) {
-                use_pair = std::abs(h) > threshold;
-            }
-
-            if (use_pair) {
-                radius = state.r1();
-                z_ref = center.z();
+            if (active_pair >= 0) {
+                const auto armors = state.get_armors_pose(armor_class);
+                const int p0 = active_pair;
+                const int p2 = active_pair + 2;
+                const Vec3 pair_center =
+                    0.5 * (armors[p0].translation() + armors[p2].translation());
+                axis_center = pair_center;
+                radius = (active_pair == 0) ? state.r1() : state.r2();
+                z_ref = pair_center.z();
             } else {
-                radius = 0.5 * (state.r1() + state.r2());
-                z_ref = center.z() + 0.5 * h;
+                const double h = state.h();
+                const double threshold = params.high_low_z_thresh > 0.0
+                    ? params.high_low_z_thresh
+                    : 0.5 * params.shooting_range_h;
+
+                bool use_pair = params.center_z_mode == CenterAxisZMode::Pair;
+                if (params.center_z_mode == CenterAxisZMode::Auto) {
+                    use_pair = std::abs(h) > threshold;
+                }
+
+                if (use_pair) {
+                    radius = state.r1();
+                    z_ref = center.z();
+                } else {
+                    radius = 0.5 * (state.r1() + state.r2());
+                    z_ref = center.z() + 0.5 * h;
+                }
             }
         } else {
             radius = state.r1();
             z_ref = center.z();
         }
 
+        const Vec3 center_from_shoot = axis_center - shoot;
+        const double distance_xy = xy_distance(center_from_shoot);
+        const double center_yaw = std::atan2(center_from_shoot.y(), center_from_shoot.x());
         const double d_front = distance_xy - radius;
         if (d_front <= 0.1) {
             return {};
@@ -375,14 +420,16 @@ struct HeavyAimer::Impl {
         double bullet_speed,
         const ISO3& shoot_in_gimbal_odom,
         const ISO3& gimbal_in_gimbal_odom,
-        const TimePoint& now
+        const TimePoint& now,
+        int active_pair = -1
     ) const {
         AimSolution result;
         auto current_target = predict_from_now(target, 0.0, now);
         auto center = center_point(
             current_target.get_target_state(),
             target.target_number,
-            shoot_in_gimbal_odom
+            shoot_in_gimbal_odom,
+            active_pair
         );
         if (!center.valid) {
             return result;
@@ -405,7 +452,8 @@ struct HeavyAimer::Impl {
             center = center_point(
                 impact_target.get_target_state(),
                 target.target_number,
-                shoot_in_gimbal_odom
+                shoot_in_gimbal_odom,
+                active_pair
             );
             if (!center.valid) {
                 return result;
@@ -430,7 +478,8 @@ struct HeavyAimer::Impl {
         center = center_point(
             impact_target.get_target_state(),
             target.target_number,
-            shoot_in_gimbal_odom
+            shoot_in_gimbal_odom,
+            active_pair
         );
         if (!center.valid) {
             return result;
@@ -456,12 +505,19 @@ struct HeavyAimer::Impl {
         return result;
     }
 
-    int best_facing_armor(const ArmorTarget& target, const ISO3& shoot_in_gimbal_odom) const {
+    int best_facing_armor(
+        const ArmorTarget& target,
+        const ISO3& shoot_in_gimbal_odom,
+        int active_pair = -1
+    ) const {
         const auto armors = target.get_target_state().get_armors_pose(target.target_number);
         const Vec3 shoot = shoot_in_gimbal_odom.translation();
         int best_id = -1;
         double best_incidence = std::numeric_limits<double>::infinity();
         for (int id = 0; id < static_cast<int>(armors.size()); ++id) {
+            if (active_pair >= 0 && (id & 1) != active_pair) {
+                continue;
+            }
             const Vec3 armor_from_shoot = armors[id].translation() - shoot;
             const double bearing = std::atan2(armor_from_shoot.y(), armor_from_shoot.x());
             const double armor_yaw =
@@ -475,8 +531,12 @@ struct HeavyAimer::Impl {
         return best_id;
     }
 
-    int select_single_armor(const ArmorTarget& target, const ISO3& shoot_in_gimbal_odom) {
-        const int best_id = best_facing_armor(target, shoot_in_gimbal_odom);
+    int select_single_armor(
+        const ArmorTarget& target,
+        const ISO3& shoot_in_gimbal_odom,
+        int active_pair = -1
+    ) {
+        const int best_id = best_facing_armor(target, shoot_in_gimbal_odom, active_pair);
         if (best_id < 0) {
             last_single_lock_id_ = -1;
             return -1;
@@ -493,7 +553,10 @@ struct HeavyAimer::Impl {
         };
 
         int selected = best_id;
-        if (last_single_lock_id_ >= 0 && last_single_lock_id_ < static_cast<int>(armors.size())) {
+        const bool lock_allowed =
+            last_single_lock_id_ >= 0 && last_single_lock_id_ < static_cast<int>(armors.size())
+            && (active_pair < 0 || (last_single_lock_id_ & 1) == active_pair);
+        if (lock_allowed) {
             const double held_incidence = incidence_of(last_single_lock_id_);
             const double best_incidence = incidence_of(best_id);
             if (held_incidence < params.max_armor_angle_rad
@@ -694,12 +757,16 @@ struct HeavyAimer::Impl {
         double control_yaw_rad,
         double control_pitch_rad,
         double actual_gimbal_yaw_rad,
-        bool gate_ready
+        bool gate_ready,
+        int active_pair = -1
     ) const {
         const auto armors =
             impact_target.get_target_state().get_armors_pose(impact_target.target_number);
         ArmorHitEval best;
         for (int id = 0; id < static_cast<int>(armors.size()); ++id) {
+            if (active_pair >= 0 && (id & 1) != active_pair) {
+                continue;
+            }
             const auto eval = evaluate_armor(
                 id,
                 armors[id],
@@ -891,6 +958,7 @@ struct HeavyAimer::Impl {
             return cmd;
         }
 
+        const int active_pair = resolve_active_pair(target);
         const bool center_mode = strategy_uses_center(target, now);
         debug_.center_mode_active = center_mode;
 
@@ -902,13 +970,15 @@ struct HeavyAimer::Impl {
                 bullet_speed,
                 shoot_in_gimbal_odom,
                 gimbal_in_gimbal_odom,
-                now
+                now,
+                active_pair
             );
             if (solution.valid) {
-                selected_id = best_facing_armor(solution.impact_target, shoot_in_gimbal_odom);
+                selected_id =
+                    best_facing_armor(solution.impact_target, shoot_in_gimbal_odom, active_pair);
             }
         } else {
-            selected_id = select_single_armor(target, shoot_in_gimbal_odom);
+            selected_id = select_single_armor(target, shoot_in_gimbal_odom, active_pair);
             solution = solve_single_aim(
                 target,
                 selected_id,
@@ -952,7 +1022,8 @@ struct HeavyAimer::Impl {
                     commanded_yaw,
                     commanded_pitch,
                     actual_gimbal_yaw,
-                    gate_ready
+                    gate_ready,
+                    active_pair
                 );
             }
 
@@ -994,7 +1065,7 @@ struct HeavyAimer::Impl {
         if (center_mode && base_eval.valid) {
             selected_id = base_eval.id;
         } else if (selected_id < 0) {
-            selected_id = best_facing_armor(base_impact_target, shoot_in_gimbal_odom);
+            selected_id = best_facing_armor(base_impact_target, shoot_in_gimbal_odom, active_pair);
         }
 
         if (selected_id < 0 || selected_id >= static_cast<int>(base_armors.size())) {
@@ -1074,6 +1145,7 @@ struct HeavyAimer::Impl {
         spin_transition_since_ = {};
         strategy_transition_elapsed_s_ = 0.0;
         last_single_lock_id_ = -1;
+        locked_lower_pair_ = -1;
 
         has_filter_state_ = false;
         filtered_yaw_rad_ = 0.0;
@@ -1113,6 +1185,7 @@ struct HeavyAimer::Impl {
     TimePoint spin_transition_since_ {};
     double strategy_transition_elapsed_s_ = 0.0;
     int last_single_lock_id_ = -1;
+    int locked_lower_pair_ = -1;
 
     bool has_filter_state_ = false;
     double filtered_yaw_rad_ = 0.0;
@@ -1198,6 +1271,8 @@ const char* center_axis_z_mode_name(CenterAxisZMode mode) noexcept {
             return "mean";
         case CenterAxisZMode::Pair:
             return "pair";
+        case CenterAxisZMode::LowerPair:
+            return "lower_pair";
     }
     return "unknown";
 }

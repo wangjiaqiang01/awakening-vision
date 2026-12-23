@@ -175,8 +175,11 @@ very_aimer:
 heavy_aimer:
   enable: false
   strategy: single_or_center
+  # 4 板车的中心高度策略：auto / mean / pair / lower_pair。
   center_z_mode: auto
   high_low_z_thresh: -1.0
+  # lower_pair 模式下高低对切换的 z 差值迟滞阈值（m）。
+  lower_pair_hysteresis_m: 0.01
   base_yaw_offset: -0.8
   base_pitch_offset: -4.0
   prediction_delay: 0.0

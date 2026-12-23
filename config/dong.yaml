@@ -301,11 +301,14 @@ heavy_aimer:
   # single_or_center：静止时锁定最佳正对装甲板，旋转时切到车体中轴；
   # center_only：除 BASE 外始终瞄准车体中轴。
   strategy: center_only
-  # 4 板车的中心高度策略：auto / mean / pair。
-  # auto 在高低板差较大时锁 pair 0/2，避免换板时 pitch 跳变。
-  center_z_mode: auto
+  # 4 板车的中心高度策略：auto / mean / pair / lower_pair。
+  # auto 在高低板差较大时锁 pair 0/2，避免换板时 pitch 跳变；
+  # lower_pair 全链路只锁定较低的一对装甲板（动态判定 0/2 或 1/3），高板正对时不触发开火。
+  center_z_mode: lower_pair
   # <= 0 时自动取 0.5 * shooting_range_h。
   high_low_z_thresh: -1.0
+  # lower_pair 模式下高低对切换的 z 差值迟滞阈值（m），防止 h≈0 时来回跳变。
+  lower_pair_hysteresis_m: 0.01
   base_yaw_offset: 0.3
   base_pitch_offset: 3
   # 视觉预测到发弹时刻的额外延迟；center_fire_delay 用于对齐中心穿越窗口。

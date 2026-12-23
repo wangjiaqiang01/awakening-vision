@@ -137,11 +137,21 @@ void test_config_parsing_and_yaml() {
         expect_invalid(c, "max_armor_angle_deg >= 90 must throw");
     }
 
+    {
+        auto c = make_config();
+        c["lower_pair_hysteresis_m"] = -0.01;
+        expect_invalid(c, "negative lower_pair_hysteresis_m must throw");
+    }
+    require(
+        std::string(center_axis_z_mode_name(CenterAxisZMode::LowerPair)) == "lower_pair",
+        "center_axis_z_mode_name(LowerPair) must return lower_pair"
+    );
+
     const auto dong = YAML::LoadFile("config/dong.yaml");
     HeavyAimer dong_aimer(dong["heavy_aimer"]);
     require(dong_aimer.enabled(), "dong.yaml must enable heavy_aimer");
     require(dong_aimer.strategy() == HeavyAimStrategy::CenterOnly, "dong.yaml strategy");
-    require(dong_aimer.center_z_mode() == CenterAxisZMode::Auto, "dong.yaml center_z_mode");
+    require(dong_aimer.center_z_mode() == CenterAxisZMode::LowerPair, "dong.yaml center_z_mode");
 
     const auto sentry = YAML::LoadFile("config/sentry.yaml");
     HeavyAimer sentry_aimer(sentry["heavy_aimer"]);
@@ -546,6 +556,222 @@ void test_center_aim_point_and_explicit_timestamp() {
     }
 }
 
+void test_lower_pair_locking() {
+    const ISO3 shoot = pose_with_yaw(0.0);
+    const ISO3 gimbal = pose_with_yaw(0.0);
+    const Vec3 center(4.0, 0.0, 0.2);
+    constexpr double r1 = 0.22;
+    constexpr double r2 = 0.30;
+    const TimePoint t0 = Clock::now();
+
+    // 1. h > 0: 0/2 is lower (z = center.z(), r = r1), 1/3 is higher (z = center.z() + h)
+    {
+        auto config = make_config(true);
+        config["center_z_mode"] = "lower_pair";
+        config["lower_pair_hysteresis_m"] = 0.01;
+        HeavyAimer aimer(config);
+
+        const double h = 0.12;
+        // car_yaw = 0 -> armor 0 faces muzzle (lower pair)
+        const auto low_facing = make_target(t0, ArmorClass::NO3, center, 0.0, 0.0, h, r1, r2);
+        const auto cmd_low = aimer.aim(low_facing, 1000.0, shoot, gimbal, t0);
+        require(cmd_low.appear && cmd_low.is_valid(), "lower_pair h>0 low facing valid");
+        require(
+            std::abs(cmd_low.aim_point.pose.translation().z() - center.z()) < 1e-7,
+            "h>0 must aim at 0/2 height center.z()"
+        );
+        require(
+            std::abs(cmd_low.aim_point.pose.translation().x() - (center.x() - r1)) < 1e-7,
+            "h>0 must use r1 for front center-axis"
+        );
+        require(
+            cmd_low.select_id == 0 || cmd_low.select_id == 2,
+            "h>0 select_id must belong to pair 0/2"
+        );
+        require(cmd_low.fire_advice, "h>0 lower plate facing muzzle must fire");
+
+        // car_yaw = pi/2 -> armor 3 (in 1/3, higher pair) faces muzzle
+        const auto high_facing =
+            make_target(t0, ArmorClass::NO3, center, M_PI / 2.0, 0.0, h, r1, r2);
+        const auto cmd_high = aimer.aim(high_facing, 1000.0, shoot, gimbal, t0);
+        require(cmd_high.appear && cmd_high.is_valid(), "lower_pair h>0 high facing valid");
+        require(
+            cmd_high.select_id == 0 || cmd_high.select_id == 2,
+            "h>0 select_id must remain in pair 0/2 even when high plate faces muzzle"
+        );
+        require(
+            !cmd_high.fire_advice,
+            "h>0 high plate facing muzzle must NOT fire in lower_pair mode"
+        );
+    }
+
+    // 2. h < 0: 1/3 is lower (z = center.z() + h, r = r2), 0/2 is higher (z = center.z())
+    {
+        auto config = make_config(true);
+        config["center_z_mode"] = "lower_pair";
+        config["lower_pair_hysteresis_m"] = 0.01;
+        HeavyAimer aimer(config);
+
+        const double h = -0.12;
+        // car_yaw = pi/2 -> armor 3 (in 1/3, lower pair) faces muzzle
+        const auto low_facing =
+            make_target(t0, ArmorClass::NO3, center, M_PI / 2.0, 0.0, h, r1, r2);
+        const auto cmd_low = aimer.aim(low_facing, 1000.0, shoot, gimbal, t0);
+        require(cmd_low.appear && cmd_low.is_valid(), "lower_pair h<0 low facing valid");
+        require(
+            std::abs(cmd_low.aim_point.pose.translation().z() - (center.z() + h)) < 1e-7,
+            "h<0 must aim at 1/3 height center.z()+h"
+        );
+        require(
+            std::abs(cmd_low.aim_point.pose.translation().x() - (center.x() - r2)) < 1e-7,
+            "h<0 must use r2 for front center-axis"
+        );
+        require(
+            cmd_low.select_id == 1 || cmd_low.select_id == 3,
+            "h<0 select_id must belong to pair 1/3"
+        );
+        require(cmd_low.fire_advice, "h<0 lower plate facing muzzle must fire");
+
+        // car_yaw = 0 -> armor 0 (in 0/2, higher pair) faces muzzle
+        const auto high_facing = make_target(t0, ArmorClass::NO3, center, 0.0, 0.0, h, r1, r2);
+        const auto cmd_high = aimer.aim(high_facing, 1000.0, shoot, gimbal, t0);
+        require(cmd_high.appear && cmd_high.is_valid(), "lower_pair h<0 high facing valid");
+        require(
+            cmd_high.select_id == 1 || cmd_high.select_id == 3,
+            "h<0 select_id must remain in pair 1/3 even when high plate faces muzzle"
+        );
+        require(
+            !cmd_high.fire_advice,
+            "h<0 high plate facing muzzle must NOT fire in lower_pair mode"
+        );
+    }
+
+    // 3. Hysteresis: h jittering within +-0.005 m does not flip pair; crossing 0.01 m flips
+    {
+        auto config = make_config(true);
+        config["center_z_mode"] = "lower_pair";
+        config["lower_pair_hysteresis_m"] = 0.01;
+        HeavyAimer aimer(config);
+
+        const auto cmd0 = aimer.aim(
+            make_target(t0, ArmorClass::NO3, center, 0.0, 0.0, 0.005, r1, r2),
+            1000.0,
+            shoot,
+            gimbal,
+            t0
+        );
+        require(cmd0.select_id == 0 || cmd0.select_id == 2, "initial h=+0.005 locks pair 0/2");
+
+        const auto t1 = t0 + std::chrono::milliseconds(10);
+        const auto cmd1 = aimer.aim(
+            make_target(t1, ArmorClass::NO3, center, 0.0, 0.0, -0.005, r1, r2),
+            1000.0,
+            shoot,
+            gimbal,
+            t1
+        );
+        require(
+            cmd1.select_id == 0 || cmd1.select_id == 2,
+            "h=-0.005 inside hysteresis band must keep pair 0/2"
+        );
+
+        const auto t2 = t1 + std::chrono::milliseconds(10);
+        const auto cmd2 = aimer.aim(
+            make_target(t2, ArmorClass::NO3, center, 0.0, 0.0, -0.015, r1, r2),
+            1000.0,
+            shoot,
+            gimbal,
+            t2
+        );
+        require(
+            cmd2.select_id == 1 || cmd2.select_id == 3,
+            "h=-0.015 beyond hysteresis must switch to pair 1/3"
+        );
+
+        const auto t3 = t2 + std::chrono::milliseconds(10);
+        const auto cmd3 = aimer.aim(
+            make_target(t3, ArmorClass::NO3, center, 0.0, 0.0, 0.005, r1, r2),
+            1000.0,
+            shoot,
+            gimbal,
+            t3
+        );
+        require(
+            cmd3.select_id == 1 || cmd3.select_id == 3,
+            "h=+0.005 inside hysteresis band must keep pair 1/3"
+        );
+
+        const auto t4 = t3 + std::chrono::milliseconds(10);
+        const auto cmd4 = aimer.aim(
+            make_target(t4, ArmorClass::NO3, center, 0.0, 0.0, 0.015, r1, r2),
+            1000.0,
+            shoot,
+            gimbal,
+            t4
+        );
+        require(
+            cmd4.select_id == 0 || cmd4.select_id == 2,
+            "h=+0.015 beyond hysteresis must switch back to pair 0/2"
+        );
+    }
+
+    // 4. single_or_center stationary mode only selects from lower pair and drops upper-pair lock
+    {
+        auto config = make_config(false);
+        config["center_z_mode"] = "lower_pair";
+        config["lower_pair_hysteresis_m"] = 0.01;
+        HeavyAimer aimer(config);
+
+        // Lock onto armor 0 when h > 0
+        const auto cmd0 = aimer.aim(
+            make_target(t0, ArmorClass::NO3, center, 0.0, 0.0, 0.10, r1, r2),
+            1000.0,
+            shoot,
+            gimbal,
+            t0
+        );
+        require(cmd0.appear && cmd0.select_id == 0, "stationary h>0 selects armor 0");
+
+        // Now h < -0.02 so pair 1/3 becomes lower while armor 0 still faces muzzle
+        const auto t1 = t0 + std::chrono::milliseconds(10);
+        const auto cmd1 = aimer.aim(
+            make_target(t1, ArmorClass::NO3, center, 0.0, 0.0, -0.10, r1, r2),
+            1000.0,
+            shoot,
+            gimbal,
+            t1
+        );
+        require(
+            cmd1.appear && (cmd1.select_id == 1 || cmd1.select_id == 3),
+            "stationary mode must drop upper-pair lock and select from lower pair 1/3"
+        );
+    }
+
+    // 5. OUTPOST and BASE are unaffected by lower_pair
+    {
+        auto config = make_config(true);
+        config["center_z_mode"] = "lower_pair";
+        HeavyAimer aimer(config);
+
+        auto outpost = make_target(t0, ArmorClass::OUTPOST, center, 0.0, 0.0, 0.0, r1, r2);
+        outpost.set_target_state([](armor_point_motion_model::State& state) {
+            state.x[armor_point_motion_model::idx::OUTPOST01DZ] = 0.1;
+            state.x[armor_point_motion_model::idx::OUTPOST02DZ] = 0.2;
+        });
+        const auto cmd_outpost = aimer.aim(outpost, 1000.0, shoot, gimbal, t0);
+        require(cmd_outpost.appear && cmd_outpost.is_valid(), "OUTPOST valid in lower_pair mode");
+        require(
+            std::abs(cmd_outpost.aim_point.pose.translation().z() - (center.z() + 0.1)) < 1e-7,
+            "OUTPOST center z must remain unaffected by lower_pair"
+        );
+
+        auto base = make_target(t0, ArmorClass::BASE, center, 0.0, 0.0, 0.0, 0.0, 0.0);
+        const auto cmd_base = aimer.aim(base, 1000.0, shoot, gimbal, t0);
+        require(cmd_base.appear && cmd_base.is_valid(), "BASE valid in lower_pair mode");
+        require(!aimer.is_center_mode_active(), "BASE must stay in single-plate mode");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -556,6 +782,7 @@ int main() {
     test_strategy_selection();
     test_command_conditioning_and_reset();
     test_center_aim_point_and_explicit_timestamp();
+    test_lower_pair_locking();
     std::cout << "PASS: heavy_aimer_test\n";
     return 0;
 }

@@ -701,6 +701,12 @@ struct Web::Impl {
                     close(fd_);
                     fd_ = -1;
                     ptr_ = nullptr;
+                } else {
+                    auto* seq = static_cast<std::atomic<uint32_t>*>(ptr_);
+                    const uint32_t s = seq->load(std::memory_order_relaxed);
+                    if ((s & 1u) != 0u) {
+                        seq->store(s & ~1u, std::memory_order_release);
+                    }
                 }
             }
             ~writer() {
@@ -722,7 +728,7 @@ struct Web::Impl {
                     return;
 
                 auto* seq = static_cast<std::atomic<uint32_t>*>(ptr_);
-                const uint32_t s = seq->load(std::memory_order_relaxed);
+                const uint32_t s = seq->load(std::memory_order_relaxed) & ~1u;
                 seq->store(s + 1, std::memory_order_relaxed);
                 uint32_t size = static_cast<uint32_t>(buf.size());
                 std::memcpy(static_cast<char*>(ptr_) + 4, &size, 4);

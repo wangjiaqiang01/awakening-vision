@@ -19,6 +19,7 @@ enum class CenterAxisZMode {
     Auto,
     Mean,
     Pair,
+    LowerPair,
 };
 
 struct HeavyAimDebugInfo {
