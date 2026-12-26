@@ -29,6 +29,7 @@ struct VisionDebugCtx {
     utils::Locked<cv::Rect2f> expanded;
     utils::Locked<double> avg_latency_ms;
     utils::Locked<GimbalCmd> gimbal_cmd;
+    utils::Locked<TxCommandDebug> tx_cmd;
     utils::Locked<std::pair<double, double>> gimbal_yaw_pitch;
     utils::Locked<std::vector<Vec3>> bullet_positions;
     utils::Locked<ISO3> odom_in_camera_cv;

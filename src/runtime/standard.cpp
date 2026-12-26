@@ -1364,6 +1364,18 @@ int main(int argc, char** argv) {
                 command_accepted = serial->set_latest_command(idle, idle);
             }
 
+            if (dbg) {
+                TxCommandDebug tx;
+                if (guarded.has_output) {
+                    tx.valid = true;
+                    tx.tracking = guarded.tracking;
+                    tx.fire = guarded.tracking && guarded.fire;
+                    tx.yaw = guarded.yaw_deg;
+                    tx.pitch = guarded.pitch_deg;
+                }
+                dbg->tx_cmd.set(tx);
+            }
+
             static bool first_command_log = true;
             static bool last_command_accepted = false;
             static bool last_tracking = false;

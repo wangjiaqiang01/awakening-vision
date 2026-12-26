@@ -4,13 +4,21 @@
 #include "tasks/auto_aim/type.hpp"
 #include "utils/common/type_common.hpp"
 #include <chrono>
+#include <cmath>
 #include <opencv2/core/types.hpp>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <tuple>
 #include <utility>
 #include <vector>
 namespace awakening::auto_aim {
+
+enum class ArmorEkfPitchFilter {
+    OFF,
+    TALL,
+    SHORT,
+};
 
 struct ArmorTrackerCfg {
     int esekf_iter_num;
@@ -37,6 +45,9 @@ struct ArmorTrackerCfg {
     double r_sigma_angle;
     double r_sigma_armor_lights_depth_diff;
     bool enable_lights_measure = false;
+    // 旋转靶高低装甲板 EKF 过滤：false=关闭，tall=只允许高板，short=只允许低板。
+    ArmorEkfPitchFilter ekf_armor_pitch_filter = ArmorEkfPitchFilter::OFF;
+    double ekf_armor_pitch_threshold_rad = -7.0 * 3.14159265358979323846 / 180.0;
     double light_match_length_ratio_gate;
     double light_match_angle_gate;
     double light_match_pos_gate_by_length_ratio;
@@ -75,6 +86,36 @@ struct ArmorTrackerCfg {
         light_match_angle_gate = config["light_match_angle_gate"].as<double>();
         light_match_pos_gate_by_length_ratio =
             config["light_match_pos_gate_by_length_ratio"].as<double>();
+        if (const auto node = config["ekf_armor_pitch_filter"]; node && !node.IsNull()) {
+            if (!node.IsScalar()) {
+                throw std::invalid_argument(
+                    "armor_tracker: ekf_armor_pitch_filter must be false, tall, or short"
+                );
+            }
+            const std::string value = node.Scalar();
+            if (value == "false" || value == "False" || value == "FALSE") {
+                ekf_armor_pitch_filter = ArmorEkfPitchFilter::OFF;
+            } else if (value == "tall" || value == "Tall" || value == "TALL") {
+                ekf_armor_pitch_filter = ArmorEkfPitchFilter::TALL;
+            } else if (value == "short" || value == "Short" || value == "SHORT") {
+                ekf_armor_pitch_filter = ArmorEkfPitchFilter::SHORT;
+            } else {
+                throw std::invalid_argument(
+                    "armor_tracker: invalid ekf_armor_pitch_filter='" + value
+                    + "', expected false, tall, or short"
+                );
+            }
+        }
+        if (const auto node = config["ekf_armor_pitch_threshold_deg"]; node && !node.IsNull()) {
+            const double threshold_deg = node.as<double>();
+            if (!std::isfinite(threshold_deg) || threshold_deg < -90.0 || threshold_deg > 90.0) {
+                throw std::invalid_argument(
+                    "armor_tracker: ekf_armor_pitch_threshold_deg must be finite in [-90, 90]"
+                );
+            }
+            ekf_armor_pitch_threshold_rad =
+                threshold_deg * 3.14159265358979323846 / 180.0;
+        }
     }
 };
 inline constexpr bool MEASURE_NORMALIZED = false;

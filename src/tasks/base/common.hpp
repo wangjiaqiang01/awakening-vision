@@ -87,6 +87,13 @@ struct AimPoint {
         frame_id = new_frame_id;
     }
 };
+struct TxCommandDebug {
+    bool valid = false;
+    bool tracking = false;
+    bool fire = false;
+    double yaw = 0.0;
+    double pitch = 0.0;
+};
 struct GimbalCmd {
     TimePoint timestamp;
     double pitch = 0;

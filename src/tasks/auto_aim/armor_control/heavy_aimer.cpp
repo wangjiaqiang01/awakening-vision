@@ -6,7 +6,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
+#include <deque>
 #include <limits>
 #include <numbers>
 #include <optional>
@@ -81,6 +83,8 @@ struct HeavyAimer::Impl {
         double cmd_lpf_tau_s = 0.02;
         double cmd_deadband_rad = 0.0;
         double cmd_rate_limit_dps = 90.0;
+        double yaw_gate_hold_s = 0.0;
+        double yaw_gate_median_window_s = 0.0;
         double reset_gap_s = 0.25;
         double spin_enter_vyaw = 0.8;
         double spin_exit_vyaw = 0.4;
@@ -112,9 +116,11 @@ struct HeavyAimer::Impl {
                 center_z_mode = CenterAxisZMode::Pair;
             } else if (center_mode_name == "lower_pair") {
                 center_z_mode = CenterAxisZMode::LowerPair;
+            } else if (center_mode_name == "both") {
+                center_z_mode = CenterAxisZMode::Both;
             } else {
                 throw std::invalid_argument(
-                    "heavy_aimer: center_z_mode must be auto, mean, pair, or lower_pair"
+                    "heavy_aimer: center_z_mode must be auto, mean, pair, lower_pair, or both"
                 );
             }
 
@@ -146,6 +152,10 @@ struct HeavyAimer::Impl {
             cmd_deadband_rad =
                 angles::from_degrees(yaml_value<double>(config, "cmd_deadband_deg", 0.0));
             cmd_rate_limit_dps = yaml_value<double>(config, "cmd_rate_limit_dps", 90.0);
+            yaw_gate_hold_s =
+                yaml_value<double>(config, "yaw_gate_hold_ms", 0.0) * 1e-3;
+            yaw_gate_median_window_s =
+                yaml_value<double>(config, "yaw_gate_median_window_ms", 0.0) * 1e-3;
             reset_gap_s = yaml_value<double>(config, "reset_gap_s", 0.25);
             spin_enter_vyaw = yaml_value<double>(config, "spin_enter_vyaw", 0.8);
             spin_exit_vyaw = yaml_value<double>(config, "spin_exit_vyaw", 0.4);
@@ -183,6 +193,8 @@ struct HeavyAimer::Impl {
             require_finite(cmd_lpf_tau_s, "cmd_lpf_tau_s");
             require_finite(cmd_deadband_rad, "cmd_deadband_deg");
             require_finite(cmd_rate_limit_dps, "cmd_rate_limit_dps");
+            require_non_negative(yaw_gate_hold_s, "yaw_gate_hold_ms");
+            require_non_negative(yaw_gate_median_window_s, "yaw_gate_median_window_ms");
             require_positive(reset_gap_s, "reset_gap_s");
             require_non_negative(spin_enter_vyaw, "spin_enter_vyaw");
             require_non_negative(spin_exit_vyaw, "spin_exit_vyaw");
@@ -315,14 +327,44 @@ struct HeavyAimer::Impl {
             radius = 0.0;
             z_ref = center.z();
         } else if (armor_num_by_armor_class(armor_class) == 4) {
-            if (active_pair >= 0) {
-                const auto armors = state.get_armors_pose(armor_class);
-                const int p0 = active_pair;
-                const int p2 = active_pair + 2;
+            const auto armors = state.get_armors_pose(armor_class);
+            int pair = active_pair;
+            if (params.center_z_mode == CenterAxisZMode::Both) {
+                // both: 不锁死低板对，按当前/预测时刻最正对射手的那块板选所属板对。
+                // 两对是 0/2 与 1/3，各自取这对中心 z；yaw 仍是共同旋转中心方向。
+                double best_incidence = std::numeric_limits<double>::infinity();
+                int best_pair = 0;
+                for (int candidate = 0; candidate < 2; ++candidate) {
+                    double pair_incidence = std::numeric_limits<double>::infinity();
+                    for (int id: { candidate, candidate + 2 }) {
+                        if (id >= static_cast<int>(armors.size())) {
+                            continue;
+                        }
+                        const Vec3 armor_from_shoot = armors[id].translation() - shoot;
+                        const double bearing =
+                            std::atan2(armor_from_shoot.y(), armor_from_shoot.x());
+                        const double armor_yaw =
+                            std::atan2(armors[id].linear()(1, 0), armors[id].linear()(0, 0));
+                        const double incidence = std::abs(shortest(bearing, armor_yaw));
+                        pair_incidence = std::min(pair_incidence, incidence);
+                    }
+                    if (pair_incidence < best_incidence) {
+                        best_incidence = pair_incidence;
+                        best_pair = candidate;
+                    }
+                }
+                pair = best_pair;
+            }
+            if (pair >= 0) {
+                const int p0 = pair;
+                const int p2 = pair + 2;
                 const Vec3 pair_center =
                     0.5 * (armors[p0].translation() + armors[p2].translation());
-                axis_center = pair_center;
-                radius = (active_pair == 0) ? state.r1() : state.r2();
+                // yaw 只跟踪 EKF 车体中心的 xy；板对中心只提供 pitch 用的高度。
+                // pair_center 的 xy 会随 EKF 姿态/高度估计旋转，直接用于 yaw 会造成车中心 yaw 摆动。
+                axis_center = center;
+                axis_center.z() = pair_center.z();
+                radius = (pair == 0) ? state.r1() : state.r2();
                 z_ref = pair_center.z();
             } else {
                 const double h = state.h();
@@ -865,8 +907,69 @@ struct HeavyAimer::Impl {
         return center_mode_active_;
     }
 
+    double yaw_gate_median(double fallback_yaw_rad) const {
+        if (yaw_gate_samples_.empty()) {
+            return fallback_yaw_rad;
+        }
+        const double reference = yaw_gate_samples_.back().second;
+        std::vector<double> offsets;
+        offsets.reserve(yaw_gate_samples_.size());
+        for (const auto& sample: yaw_gate_samples_) {
+            offsets.push_back(shortest(reference, sample.second));
+        }
+        std::sort(offsets.begin(), offsets.end());
+        const std::size_t count = offsets.size();
+        const double median_offset =
+            (count % 2 == 1)
+                ? offsets[count / 2]
+                : 0.5 * (offsets[count / 2 - 1] + offsets[count / 2]);
+        return angles::normalize_angle(reference + median_offset);
+    }
+
+    double apply_yaw_gate(double yaw_rad, const TimePoint& now) {
+        const double hold_s = params.yaw_gate_hold_s;
+        const double median_window_s = params.yaw_gate_median_window_s;
+        if (hold_s <= 0.0 && median_window_s <= 0.0) {
+            yaw_gate_samples_.clear();
+            yaw_gate_has_hold_ = false;
+            return yaw_rad;
+        }
+
+        if (median_window_s > 0.0) {
+            yaw_gate_samples_.emplace_back(now, yaw_rad);
+            const auto window = std::chrono::duration_cast<TimePoint::duration>(
+                std::chrono::duration<double>(median_window_s)
+            );
+            const TimePoint cutoff = now - window;
+            while (!yaw_gate_samples_.empty() && yaw_gate_samples_.front().first < cutoff) {
+                yaw_gate_samples_.pop_front();
+            }
+        }
+
+        const double median_yaw =
+            median_window_s > 0.0 ? yaw_gate_median(yaw_rad) : yaw_rad;
+        if (hold_s <= 0.0) {
+            return median_yaw;
+        }
+
+        if (!yaw_gate_has_hold_ || now >= yaw_gate_hold_until_) {
+            yaw_gate_held_yaw_rad_ = median_yaw;
+            yaw_gate_hold_until_ =
+                now + std::chrono::duration_cast<TimePoint::duration>(
+                          std::chrono::duration<double>(hold_s)
+                      );
+            yaw_gate_has_hold_ = true;
+        }
+        return yaw_gate_held_yaw_rad_;
+    }
+
     std::pair<double, double>
-    condition_command(double target_yaw_rad, double target_pitch_rad, double dt_s) {
+    condition_command(
+        double target_yaw_rad,
+        double target_pitch_rad,
+        double dt_s,
+        const TimePoint& now
+    ) {
         if (!has_filter_state_) {
             filtered_yaw_rad_ = target_yaw_rad;
             filtered_pitch_rad_ = target_pitch_rad;
@@ -905,6 +1008,8 @@ struct HeavyAimer::Impl {
                 conditioned_pitch = last_output_pitch_rad_ + std::copysign(max_step, pitch_delta);
             }
         }
+
+        conditioned_yaw = apply_yaw_gate(conditioned_yaw, now);
 
         held_yaw_rad_ = conditioned_yaw;
         held_pitch_rad_ = conditioned_pitch;
@@ -994,7 +1099,7 @@ struct HeavyAimer::Impl {
         }
 
         const auto commanded =
-            condition_command(solution.control.yaw_rad, solution.control.pitch_rad, dt_s);
+            condition_command(solution.control.yaw_rad, solution.control.pitch_rad, dt_s, now);
         const double commanded_yaw = commanded.first;
         const double commanded_pitch = commanded.second;
         const Vec3 gimbal_rpy =
@@ -1158,6 +1263,11 @@ struct HeavyAimer::Impl {
         last_output_pitch_rad_ = 0.0;
         last_output_velocity_dps_ = { 0.0, 0.0 };
 
+        yaw_gate_samples_.clear();
+        yaw_gate_has_hold_ = false;
+        yaw_gate_held_yaw_rad_ = 0.0;
+        yaw_gate_hold_until_ = {};
+
         gate_active_ = false;
         gate_ready_ = false;
         gate_since_ = {};
@@ -1197,6 +1307,11 @@ struct HeavyAimer::Impl {
     double last_output_yaw_rad_ = 0.0;
     double last_output_pitch_rad_ = 0.0;
     std::pair<double, double> last_output_velocity_dps_ = { 0.0, 0.0 };
+
+    std::deque<std::pair<TimePoint, double>> yaw_gate_samples_;
+    bool yaw_gate_has_hold_ = false;
+    double yaw_gate_held_yaw_rad_ = 0.0;
+    TimePoint yaw_gate_hold_until_ {};
 
     bool gate_active_ = false;
     bool gate_ready_ = false;
@@ -1273,6 +1388,8 @@ const char* center_axis_z_mode_name(CenterAxisZMode mode) noexcept {
             return "pair";
         case CenterAxisZMode::LowerPair:
             return "lower_pair";
+        case CenterAxisZMode::Both:
+            return "both";
     }
     return "unknown";
 }

@@ -1,0 +1,709 @@
+mode: auto_aim
+enemy_color: blue
+bullet_speed: 13.0
+serial:
+  enable: true
+  device_name: /dev/serial/by-id/usb-YueLuEmbedded_Vision_Comm_port_3073358E3034-if00
+  baud_rate: 115200
+  char_size: 8
+  read_buf_size: 4096
+  protocol: 18
+  telemetry_gimbal_id: 1
+  telemetry_shoot_id: 2
+  frame_timeout_ms: 1000
+  idle_timeout_ms: 3000
+  reconnect_ms: 500
+  command_tx_hz: 100
+  command_timeout_ms: 500
+  command_guard:
+    profile: raw
+    acquire_ms: 0
+    fire_settle_ms: 0
+    min_distance_m: 0.01
+    max_distance_m: 100.0
+    max_yaw_jump_deg: 360.0
+    max_pitch_jump_deg: 180.0
+    max_yaw_rate_deg_s: 1000000000.0
+    max_pitch_rate_deg_s: 1000000000.0
+    filter_time_constant_s: 0.0
+    fire_alignment_tolerance_deg: 180.0
+    reset_on_target_change: false
+  pitch_sign: 1
+  telemetry_pitch_sign: -1
+serial_send_to_image_microseconds: -3750
+use_sim: false
+a_send_gain:
+  yaw: 1
+  pitch: 1
+record:
+  enable: false
+debug_timing:
+  enable: true
+  every_n: 1
+  path: log/timing.csv
+tf:
+  camera_in_gimbal:
+    t:
+    - 0.1370340972566467
+    - 0.07746794309329344
+    - -0.034119715120612501
+    R:
+    - 0.99931967369224506
+    - -0.021002939726674219
+    - 0.030316106188994271
+    - 0.023228408208169436
+    - 0.99691087482473306
+    - -0.075027652957424973
+    - -0.028646654669251204
+    - 0.075680804561149034
+    - 0.99672051498764569
+  shoot_in_gimbal:
+    t:
+    - 0.1485558
+    - -0.0065291
+    - 0.007204
+    R:
+    - 0.999841684
+    - 4.33777696e-05
+    - -0.0177934107
+    - -0.000201458027
+    - 0.999960529
+    - -0.00888250587
+    - 0.0177923231
+    - 0.00888468425
+    - 0.999802228
+  omin_0_in_big_yaw:
+    t:
+    - 0.0
+    - 0.2
+    - -0.1
+    R:
+    - 0.0
+    - -1.0
+    - 0.0
+    - 1.0
+    - 0.0
+    - 0.0
+    - 0.0
+    - 0.0
+    - 1.0
+  omin_1_in_big_yaw:
+    t:
+    - -0.1
+    - -0.15
+    - -0.1
+    R:
+    - -0.74314483
+    - 0.66913061
+    - 0.0
+    - -0.66913061
+    - -0.74314483
+    - 0.0
+    - 0.0
+    - 0.0
+    - 1.0
+wheel_odometry:
+  q_xyz:
+  - 10.0
+  - 10.0
+  - 1.0
+  r_vxyz:
+  - 0.05
+  - 0.05
+  - 0.05
+bullet_pick_up:
+  ballistic_trajectory:
+    gravity: 9.8
+    resistance: 0.092
+auto_exposure:
+  enable: true
+  target_brightness: 27.0
+  tolerance: 3.0
+  step_gain: 15.0
+  decay_step: 1
+  exposure_min: 200.0
+  exposure_max: 6000.0
+  control_interval_ms: 300
+armor_detector:
+  max_infer_num: 2
+  backend: openvino
+  yolo_detector:
+    model_path: ${ROOT_DIR}/model/yolov8.xml
+    device_name: GPU.0
+    conf_threshold: 0.7
+    nms_threshold: 0.3
+    input_w: 416
+    input_h: 416
+    class_num: 2
+  net_detector:
+    openvino:
+      model_path: ${ROOT_DIR}/model/opt-1208-001.onnx
+      device_name: GPU
+      perf_mode: THROUGHPUT
+      execution_mode: PERFORMANCE
+      infer_request_buffer_num: 10
+    tensorrt:
+      model_path: ${ROOT_DIR}/model/opt-1208-001.onnx
+      copy_context_num: 3
+      min_free_mem_ratio: 0.1
+      use_cuda_preproces: true
+    armor_infer:
+      model_type: tup
+      conf_threshold: 0.2
+  number_classifier:
+    enable: true
+    model_path: ${ROOT_DIR}/model/mlp.onnx
+    label_path: ${ROOT_DIR}/model/label.txt
+  color_classifier:
+    enable: true
+    diff_threshold: 20.0
+  cv:
+    light:
+      bin_threshold: 120.0
+      net_ref_threshold_tol: 50.0
+      min_wh_ratio: 0.001
+      max_wh_ratio: 0.4
+      max_angle: 40.0
+    armor:
+      min_ratio: 0.8
+      max_ratio: 5.0
+armor_tracker:
+  # 旋转靶高低装甲板 EKF 过滤：false=不开启；tall=只允许高装甲板进入 EKF；short=只允许低装甲板进入 EKF。
+  # 分界值为装甲板世界系仰角 pitch（单位 degree）；tall 接受 pitch >= 阈值，short 接受 pitch < 阈值。
+  # 开启后独立灯条更新会被禁用，避免未经高低板判定的灯条绕过过滤。
+  ekf_armor_pitch_filter: false
+  ekf_armor_pitch_threshold_deg: -2
+  esekf_iter_num: 5
+  lost_time_thres: 0.5
+  lost_time_thres_outpost: 2.0
+  tracking_thres: 10
+  ekf_update_stride: 1
+  armor_match_gate: 300.0
+  armor_match_gate_not_all_init: 1000.0
+  armor_match_w_center_err: 5.0
+  armor_match_w_angle_err: 10.0
+  armor_match_w_side_length_err: 1.0
+  qxyz_common:
+  - 2.0
+  - 2.0
+  - 0.05
+  qyaw_common: 100.0
+  qxyz_output:
+  - 1.0
+  - 1.0
+  - 0.5
+  qyaw_output: 0.01
+  q_r: 1.0e-07
+  q_h: 1.0e-07
+  q_wpr: 1.0e-07
+  q_outpost_dz: 0.01
+  enable_lights_measure: false
+  light_match_length_ratio_gate: 0.2
+  light_match_angle_gate: 0.2
+  light_match_pos_gate_by_length_ratio: 5.0
+  r_sigma_px_by_length_ratio: 0.2
+  r_sigma_length_by_length_ratio: 0.5
+  r_sigma_angle: 0.5
+  r_sigma_armor_lights_depth_diff: 0.1
+auto_aim_fsm:
+  single_whole_up: 1.5
+  single_whole_down: 1.0
+  whole_pair_up: 10.5
+  whole_pair_down: 9.5
+  pair_center_up: 16.5
+  pair_center_down: 15.0
+  transfer_time: 0.5
+very_aimer:
+  type: limit
+  mpc_mode: vision_d
+  gimbal_response_delay_ms: 0.0
+  base_yaw_offset: 0.3
+  base_pitch_offset: -0.5
+  sample_total_time: 1.0
+  sample_horizon: 200
+  mpc_max_iter: 60
+  mpc_out_index: 6
+  mpc_max_yaw_acc: 120
+  mpc_max_pitch_acc: 60
+  fire_delay_min: 0.01
+  fire_delay_max: 0.05
+  fire_gate_enable: false
+  fire_gate_yaw_enter_deg: 0.5
+  fire_gate_yaw_exit_deg: 0.8
+  fire_gate_hold_ms: 10
+  max_yaw_acc: 80
+  max_pitch_acc: 50
+  cmd_rate_limit_dps: 120
+  prediction_delay: 0.0
+  aim_center_more_prediction_time: 0.0
+  shooting_range_h: 0.12
+  shooting_range_w_small: 0.12
+  shooting_range_w_large: 0.24
+  min_enable_pitch_deg: 0.25
+  min_enable_yaw_deg: 0.25
+  ballistic_trajectory:
+    gravity: 9.8
+    resistance: 0.001
+heavy_aimer:
+  enable: true
+  strategy: center_only
+  center_z_mode: lower_pair #both 可选 
+  high_low_z_thresh: -1.0
+  lower_pair_hysteresis_m: 0.01
+  base_yaw_offset: -2.2
+  base_pitch_offset: 0
+  prediction_delay: 0.0
+  center_fire_delay: 0.03
+  fire_delay_spread: 0.0
+  max_armor_angle_deg: 35.0
+  shooting_range_h: 0.12
+  shooting_range_w_small: 0.12
+  shooting_range_w_large: 0.24
+  min_enable_yaw_deg: 0.25
+  min_enable_pitch_deg: 0.25
+  fire_gate_enable: true
+  fire_gate_yaw_enter_deg: 1.0
+  fire_gate_yaw_exit_deg: 1.5
+  fire_gate_hold_ms: 15.0
+  cmd_lpf_tau_s: 0.02
+  cmd_deadband_deg: 0.0
+  cmd_rate_limit_dps: 90.0
+  yaw_gate_hold_ms: 500.0
+  yaw_gate_median_window_ms: 200.0
+  reset_gap_s: 0.25
+  spin_enter_vyaw: 0.8
+  spin_exit_vyaw: 0.4
+  strategy_transfer_time_s: 0.15
+  single_lock_switch_margin_deg: 10.0
+  ballistic_trajectory:
+    gravity: 9.8
+    resistance: 0.001
+rune_detector:
+  max_infer_num: 1
+  backend: openvino
+  net_detector:
+    openvino:
+      model_path: ${ROOT_DIR}/model/cb_rune.onnx
+      device_name: GPU
+      perf_mode: THROUGHPUT
+      execution_mode: PERFORMANCE
+      infer_request_buffer_num: 10
+    tensorrt:
+      model_path: ${ROOT_DIR}/model/cb_rune.onnx
+      copy_context_num: 3
+      min_free_mem_ratio: 0.1
+      use_cuda_preproces: true
+    rune_infer:
+      model_type: cb
+      conf_threshold: 0.2
+  cv:
+    bin_threshold: 70
+    color_diff_thresh: 10
+    rune_r_min_area: 1
+    rune_r_max_area: 999999999
+    rune_r_1x1ratio_tol: 0.7
+    rune_r_fill_ratio_min: 0.1
+    rune_pan_min_area: 10
+    rune_pan_max_area: 99999999
+    rune_pan_cluster_radius: 70
+    rune_pan_max_square_ratio: 1.3
+rune_tracker:
+  lost_time_thres: 2.0
+  tracking_thres: 10
+  esekf_iter_num: 5
+  q_xyz:
+  - 0.0001
+  - 0.0001
+  - 0.0001
+  q_yaw: 0.1
+  q_roll: 10.0
+  q_a: 1.0e-05
+  q_w: 1.0e-05
+  q_tau: 1.0e-06
+  match_gate: 50.0
+  voter_state_need_count: 50
+  voter_mode_need_count: 20
+  big_args_continue_time: 1.0
+  r_sigma_pix_by_hand_length_ratio_cv: 0.05
+  r_sigma_pix_by_hand_length_ratio_net: 0.2
+rune_aimer:
+  base_yaw_offset: -0.0
+  base_pitch_offset: -1.5
+  sample_total_time: 0.5
+  sample_horizon: 10
+  prediction_delay: -0.0
+  max_yaw_acc: 40
+  max_pitch_acc: 50
+  shooting_range_h: 0.12
+  shooting_range_w: 0.12
+  min_enable_pitch_deg: 0.25
+  min_enable_yaw_deg: 0.25
+  ballistic_trajectory:
+    gravity: 9.8
+    resistance: 0.001
+camera:
+  type: hik
+  hik_camera:
+    target_sn: DA8419510
+    adc_bit_depth_enable: false
+    adc_bit_depth: Bits_8
+    pixel_format: BayerRG8
+    reverse_x: false
+    reverse_y: false
+    width: 1440
+    height: 1080
+    offset_x: 0
+    offset_y: 0
+    acquisition_frame_rate_enable: true
+    acquisition_frame_rate: 90
+    exposure_time: 6000
+    transport_delay_us: 0
+    gain: 16.0114
+    gamma_enable: false
+    gamma: 0.7
+    trigger_mode: false
+    trigger_source: ''
+    trigger_activation: ''
+    format: bgr
+    use_cuda_cvt: true
+  camera_info:
+    image_width: 1440
+    image_height: 1080
+    camera_name: narrow_stereo
+    camera_matrix:
+      rows: 3
+      cols: 3
+      data:
+      - 1770.4059160424342
+      - 0.0
+      - 711.4156911828662
+      - 0.0
+      - 1771.3929460350564
+      - 547.0578133378108
+      - 0.0
+      - 0.0
+      - 1.0
+    distortion_model: plumb_bob
+    distortion_coefficients:
+      rows: 1
+      cols: 5
+      data:
+      - -0.08485930456341924
+      - 0.14128363690894358
+      - -0.0014248052899205582
+      - 0.0005821289334061978
+      - 0.0
+    rectification_matrix:
+      rows: 3
+      cols: 3
+      data:
+      - 1.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 1.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 1.0
+    projection_matrix:
+      rows: 3
+      cols: 4
+      data:
+      - 1770.4059160424342
+      - 0.0
+      - 711.4156911828662
+      - 0.0
+      - 0.0
+      - 1771.3929460350564
+      - 547.0578133378108
+      - 0.0
+      - 0.0
+      - 0.0
+      - 1.0
+      - 0.0
+armor_omni:
+  fps: 60.0
+  max_infer_num: 3
+  armor_detector:
+    armor_infer:
+      model_type: tup
+      conf_threshold: 0.2
+    net_detector:
+      backend: openvino
+      openvino:
+        model_path: ${ROOT_DIR}/model/opt-1208-001.onnx
+        device_name: GPU
+        perf_mode: THROUGHPUT
+        execution_mode: PERFORMANCE
+        infer_request_buffer_num: 10
+      tensorrt:
+        model_path: ${ROOT_DIR}/model/opt-1208-001.onnx
+        copy_context_num: 3
+        min_free_mem_ratio: 0.1
+        use_cuda_preproces: true
+    number_classifier:
+      enable: true
+      model_path: ${ROOT_DIR}/model/mlp.onnx
+      label_path: ${ROOT_DIR}/model/label.txt
+    color_classifier:
+      enable: true
+      diff_threshold: 20.0
+  armor_tracker:
+    lost_time_thres: 0.5
+    tracking_thres: 3
+    match_gate_at_1m: 500.0
+    match_gate_not_all_init_at_1m: 3000.0
+    qxyz_common:
+    - 20.0
+    - 20.0
+    - 1.0
+    qyaw_common: 100.0
+    qxyz_output:
+    - 10.0
+    - 10.0
+    - 0.5
+    qyaw_output: 0.01
+    q_r: 1.0e-07
+    q_l: 1.0e-07
+    q_h: 1.0e-07
+    q_outpost_dz: 0.5
+    r_sigma_px_by_length_ratio: 0.2
+    r_sigma_length_by_length_ratio: 0.5
+    r_sigma_angle: 0.5
+    r_sigma_armor_lights_depth_diff: 0.1
+    esekf_iter_num: 1
+  camera0:
+    uvc_camera:
+      device_name: /dev/v4l/by-path/pci-0000:00:14.0-usb-0:2.4:1.0-video-index0
+      fps: 30
+      width: 1280
+      height: 720
+      exposure: 50
+      gain: 10.0
+      gamma: 100
+    camera_info:
+      image_width: 1440
+      image_height: 1080
+      camera_name: narrow_stereo
+      camera_matrix:
+        rows: 3
+        cols: 3
+        data:
+        - 759.73071
+        - 0.0
+        - 336.19053
+        - 0.0
+        - 761.16771
+        - 231.83002
+        - 0.0
+        - 0.0
+        - 1.0
+      distortion_model: plumb_bob
+      distortion_coefficients:
+        rows: 1
+        cols: 5
+        data:
+        - 0.000281
+        - 0.144018
+        - 0.005509
+        - -0.00433
+        - 0.0
+      rectification_matrix:
+        rows: 3
+        cols: 3
+        data:
+        - 1.0
+        - 0.0
+        - 0.0
+        - 0.0
+        - 1.0
+        - 0.0
+        - 0.0
+        - 0.0
+        - 1.0
+      projection_matrix:
+        rows: 3
+        cols: 4
+        data:
+        - 1793.54229
+        - 0.0
+        - 730.67194
+        - 0.0
+        - 0.0
+        - 1794.48784
+        - 529.46193
+        - 0.0
+        - 0.0
+        - 0.0
+        - 1.0
+        - 0.0
+  camera1:
+    uvc_camera:
+      device_name: /dev/v4l/by-path/pci-0000:00:14.0-usb-0:2.1:1.0-video-index0
+      fps: 30
+      width: 1280
+      height: 720
+      exposure: 50
+      gain: 10.0
+      gamma: 100
+    camera_info:
+      image_width: 1440
+      image_height: 1080
+      camera_name: narrow_stereo
+      camera_matrix:
+        rows: 3
+        cols: 3
+        data:
+        - 759.73071
+        - 0.0
+        - 336.19053
+        - 0.0
+        - 761.16771
+        - 231.83002
+        - 0.0
+        - 0.0
+        - 1.0
+      distortion_model: plumb_bob
+      distortion_coefficients:
+        rows: 1
+        cols: 5
+        data:
+        - 0.000281
+        - 0.144018
+        - 0.005509
+        - -0.00433
+        - 0.0
+      rectification_matrix:
+        rows: 3
+        cols: 3
+        data:
+        - 1.0
+        - 0.0
+        - 0.0
+        - 0.0
+        - 1.0
+        - 0.0
+        - 0.0
+        - 0.0
+        - 1.0
+      projection_matrix:
+        rows: 3
+        cols: 4
+        data:
+        - 1793.54229
+        - 0.0
+        - 730.67194
+        - 0.0
+        - 0.0
+        - 1794.48784
+        - 529.46193
+        - 0.0
+        - 0.0
+        - 0.0
+        - 1.0
+        - 0.0
+uvc_camera_test:
+  uvc_camera:
+    device_name: ''
+    fps: 30
+    width: 1280
+    height: 720
+    exposure: 50
+    gain: 10.0
+    gamma: 100
+  camera_info:
+    image_width: 1440
+    image_height: 1080
+    camera_name: narrow_stereo
+    camera_matrix:
+      rows: 3
+      cols: 3
+      data:
+      - 759.73071
+      - 0.0
+      - 336.19053
+      - 0.0
+      - 761.16771
+      - 231.83002
+      - 0.0
+      - 0.0
+      - 1.0
+    distortion_model: plumb_bob
+    distortion_coefficients:
+      rows: 1
+      cols: 5
+      data:
+      - 0.000281
+      - 0.144018
+      - 0.005509
+      - -0.00433
+      - 0.0
+    rectification_matrix:
+      rows: 3
+      cols: 3
+      data:
+      - 1.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 1.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 1.0
+    projection_matrix:
+      rows: 3
+      cols: 4
+      data:
+      - 1793.54229
+      - 0.0
+      - 730.67194
+      - 0.0
+      - 0.0
+      - 1794.48784
+      - 529.46193
+      - 0.0
+      - 0.0
+      - 0.0
+      - 1.0
+      - 0.0
+brain:
+  enable: true
+  mode: home
+  home:
+    go_home_hp_ratio: 0.4
+    home_bullet_num: 10
+    start_in_referee_map:
+      t:
+      - 3.3
+      - 8
+      - -1.6
+      R:
+      - 1.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 1.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 1.0
+  dog:
+    go_home_hp_ratio: 0.4
+    home_bullet_num: 10
+    start_in_referee_map:
+      t:
+      - 3.3
+      - 8
+      - -1.6
+      R:
+      - 1.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 1.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 1.0

@@ -5,6 +5,7 @@
 #include "utils/logger.hpp"
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <limits>
 #include <utility>
 #include <vector>
@@ -13,6 +14,56 @@ struct ArmorTracker::Impl {
     Impl(const YAML::Node& config) {
         cfg_.load(config);
         AWAKENING_INFO("armor_tracker: ekf_update_stride={} (1=off)", cfg_.ekf_update_stride);
+        if (cfg_.ekf_armor_pitch_filter != ArmorEkfPitchFilter::OFF) {
+            AWAKENING_INFO(
+                "armor_tracker: ekf_armor_pitch_filter={} threshold={:.3f} deg",
+                cfg_.ekf_armor_pitch_filter == ArmorEkfPitchFilter::TALL ? "tall" : "short",
+                cfg_.ekf_armor_pitch_threshold_rad * 180.0 / 3.14159265358979323846
+            );
+        }
+    }
+
+    double armor_los_pitch_rad(
+        const Armor& armor,
+        const ISO3& camera_cv_in_odom
+    ) const noexcept {
+        // vision-d 的 ypd_in_world[1] 是装甲板相对云台/相机世界系原点的仰角。
+        // 这里使用相机在 odom 下的位置作为观测原点，避免机器人平移后 odom 原点漂移。
+        const Vec3 delta = armor.pose.translation() - camera_cv_in_odom.translation();
+        return std::atan2(delta.z(), std::hypot(delta.x(), delta.y()));
+    }
+
+    bool armor_pitch_allowed(double pitch_rad) const noexcept {
+        if (cfg_.ekf_armor_pitch_filter == ArmorEkfPitchFilter::OFF) {
+            return true;
+        }
+        if (!std::isfinite(pitch_rad)) {
+            return false;
+        }
+        if (cfg_.ekf_armor_pitch_filter == ArmorEkfPitchFilter::TALL) {
+            return pitch_rad >= cfg_.ekf_armor_pitch_threshold_rad;
+        }
+        return pitch_rad < cfg_.ekf_armor_pitch_threshold_rad;
+    }
+
+    void filter_armors_by_ekf_pitch(
+        Armors& armors,
+        const CameraInfo& camera_info,
+        const ISO3& camera_cv_in_odom
+    ) const {
+        if (cfg_.ekf_armor_pitch_filter == ArmorEkfPitchFilter::OFF) {
+            return;
+        }
+        for (auto it = armors.armors.begin(); it != armors.armors.end();) {
+            Armor observed = *it;
+            if (!ArmorTarget::armor_pnp(observed, camera_info, camera_cv_in_odom)
+                || !armor_pitch_allowed(armor_los_pitch_rad(observed, camera_cv_in_odom)))
+            {
+                it = armors.armors.erase(it);
+                continue;
+            }
+            ++it;
+        }
     }
     ArmorTarget track(
         Armors& armors,
@@ -20,6 +71,8 @@ struct ArmorTracker::Impl {
         const ISO3& camera_cv_in_odom,
         int frame_id
     ) {
+        // 可选高低板过滤：只允许指定 pitch 区间的装甲板进入后续关联与 EKF。
+        filter_armors_by_ekf_pitch(armors, camera_info, camera_cv_in_odom);
         auto& cur = target_buf_[cur_target_idx_];
         auto& pre = target_buf_[pre_target_idx_];
         bool ekf_updated_this_frame = false;
@@ -131,13 +184,17 @@ struct ArmorTracker::Impl {
         target.predict_ekf(armors.timestamp);
         auto matched_armors =
             target.match_armor(candidates, armors.timestamp, camera_info, camera_cv_in_odom);
-        auto matched_lights = target.match_light(
-            armors.lights,
-            matched_armors,
-            armors.timestamp,
-            camera_info,
-            camera_cv_in_odom
-        );
+        std::vector<std::tuple<int, bool, Light>> matched_lights;
+        if (cfg_.ekf_armor_pitch_filter == ArmorEkfPitchFilter::OFF) {
+            matched_lights = target.match_light(
+                armors.lights,
+                matched_armors,
+                armors.timestamp,
+                camera_info,
+                camera_cv_in_odom
+            );
+        }
+        // 过滤开启时禁用独立灯条更新，避免未经高低判定的灯条绕过过滤进入 EKF。
         const int updated = target.update(
             matched_armors,
             matched_lights,

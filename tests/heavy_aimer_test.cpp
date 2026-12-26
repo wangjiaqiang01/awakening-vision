@@ -146,6 +146,10 @@ void test_config_parsing_and_yaml() {
         std::string(center_axis_z_mode_name(CenterAxisZMode::LowerPair)) == "lower_pair",
         "center_axis_z_mode_name(LowerPair) must return lower_pair"
     );
+    require(
+        std::string(center_axis_z_mode_name(CenterAxisZMode::Both)) == "both",
+        "center_axis_z_mode_name(Both) must return both"
+    );
 
     const auto dong = YAML::LoadFile("config/dong.yaml");
     HeavyAimer dong_aimer(dong["heavy_aimer"]);
@@ -772,6 +776,59 @@ void test_lower_pair_locking() {
     }
 }
 
+void test_both_pair_aiming() {
+    const ISO3 shoot = pose_with_yaw(0.0);
+    const ISO3 gimbal = pose_with_yaw(0.0);
+    const Vec3 center(4.0, 0.0, 0.2);
+    constexpr double r1 = 0.22;
+    constexpr double r2 = 0.30;
+    constexpr double h = 0.12;
+    const TimePoint t0 = Clock::now();
+
+    auto config = make_config(true);
+    config["center_z_mode"] = "both";
+    HeavyAimer aimer(config);
+
+    // car_yaw = 0 -> armor 0 (pair 0/2, z = center.z()) faces muzzle.
+    const auto low = make_target(t0, ArmorClass::NO3, center, 0.0, 0.0, h, r1, r2);
+    const auto cmd_low = aimer.aim(low, 1000.0, shoot, gimbal, t0);
+    require(cmd_low.appear && cmd_low.is_valid(), "both low facing valid");
+    require(
+        std::abs(cmd_low.aim_point.pose.translation().z() - center.z()) < 1e-7,
+        "both low facing must use pair 0/2 height"
+    );
+    require(
+        std::abs(cmd_low.aim_point.pose.translation().x() - (center.x() - r1)) < 1e-7,
+        "both low facing must use r1"
+    );
+    require(
+        cmd_low.select_id == 0 || cmd_low.select_id == 2,
+        "both low facing select_id must be pair 0/2"
+    );
+    require(cmd_low.fire_advice, "both low plate facing muzzle must fire");
+    require(std::abs(cmd_low.target_yaw) < 1e-6, "both yaw must stay on car center axis");
+
+    // car_yaw = pi/2 -> armor 3 (pair 1/3, z = center.z()+h) faces muzzle.
+    aimer.reset();
+    const auto high = make_target(t0, ArmorClass::NO3, center, M_PI / 2.0, 0.0, h, r1, r2);
+    const auto cmd_high = aimer.aim(high, 1000.0, shoot, gimbal, t0);
+    require(cmd_high.appear && cmd_high.is_valid(), "both high facing valid");
+    require(
+        std::abs(cmd_high.aim_point.pose.translation().z() - (center.z() + h)) < 1e-7,
+        "both high facing must use pair 1/3 height"
+    );
+    require(
+        std::abs(cmd_high.aim_point.pose.translation().x() - (center.x() - r2)) < 1e-7,
+        "both high facing must use r2"
+    );
+    require(
+        cmd_high.select_id == 1 || cmd_high.select_id == 3,
+        "both high facing select_id must be pair 1/3"
+    );
+    require(cmd_high.fire_advice, "both high plate facing muzzle must fire");
+    require(std::abs(cmd_high.target_yaw) < 1e-6, "both high yaw must stay on car center axis");
+}
+
 } // namespace
 
 int main() {
@@ -783,6 +840,7 @@ int main() {
     test_command_conditioning_and_reset();
     test_center_aim_point_and_explicit_timestamp();
     test_lower_pair_locking();
+    test_both_pair_aiming();
     std::cout << "PASS: heavy_aimer_test\n";
     return 0;
 }

@@ -617,6 +617,14 @@ struct Web::Impl {
         rune_target_state.predict(Clock::now(), rune_target.voter);
         auto ground_truth = ctx.ground_truth.get();
         d.time_log.handle_once(t);
+        // fire_advice 是瞄准器下发的开火标志；raw profile 下即串口 tx fireflag。
+        d.fire_log.handle_once((ctx.gimbal_cmd.get().appear && ctx.gimbal_cmd.get().fire_advice) ? 1.0 : 0.0);
+        auto tx_cmd = ctx.tx_cmd.get();
+        d.tx_yaw_log.handle_once(tx_cmd.yaw);
+        d.tx_pitch_log.handle_once(tx_cmd.pitch);
+        d.tx_fire_log.handle_once(tx_cmd.fire ? 1.0 : 0.0);
+        d.tx_tracking_log.handle_once(tx_cmd.tracking ? 1.0 : 0.0);
+        d.tx_valid_log.handle_once(tx_cmd.valid ? 1.0 : 0.0);
         auto un_warp = [&](double _yaw) {
             return last_yaw + angles::shortest_angular_distance_degrees(last_yaw, _yaw);
         };
@@ -779,6 +787,12 @@ struct Web::Impl {
         nlohmann::json j;
 #define DEBUG_LOG_LIST(X) \
     X(double, 100, time) \
+    X(double, 100, fire) \
+    X(double, 100, tx_yaw) \
+    X(double, 100, tx_pitch) \
+    X(double, 100, tx_fire) \
+    X(double, 100, tx_tracking) \
+    X(double, 100, tx_valid) \
     X(double, 100, yaw) \
     X(double, 100, pitch) \
     X(double, 100, target_yaw) \
